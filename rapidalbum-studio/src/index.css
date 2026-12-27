@@ -1,0 +1,177 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Manrope', system-ui, -apple-system, sans-serif;
+    --font-serif: 'Cormorant Garamond', Georgia, serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Dynamic Studio Theme Tokens (populated from themes.json / user custom colors) */
+    --t-bg: #0d0d0f;
+    --t-panel: #18181b;
+    --t-panel-alt: #141417;
+    --t-panel-elevated: #1f1f24;
+    --t-canvas-bg: #111113;
+    --t-border: rgba(255, 255, 255, 0.10);
+    --t-text: #e4e4e7;
+    --t-text-muted: #a1a1aa;
+    --t-accent: #e5a93c;
+    --t-dot: rgba(255, 255, 255, 0.055);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: var(--t-bg);
+    color: var(--t-text);
+  }
+
+  /* Custom studio scrollbars */
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--t-panel-alt);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--t-text-muted) 40%, transparent);
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--t-text-muted) 65%, transparent);
+  }
+}
+
+.font-serif-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Studio canvas dot grid */
+.canvas-workspace-bg {
+  background-color: var(--t-canvas-bg);
+  background-image: radial-gradient(var(--t-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Checkerboard transparency indicator for masks/stickers */
+.alpha-checker {
+  background-color: var(--t-panel-elevated);
+  background-image:
+    linear-gradient(45deg, rgba(128, 128, 128, 0.22) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(128, 128, 128, 0.22) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(128, 128, 128, 0.22) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(128, 128, 128, 0.22) 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+}
+
+/* Custom range input styling for Photoshop-style sliders */
+input[type='range'].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 3px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--t-text-muted) 38%, transparent);
+  outline: none;
+}
+
+input[type='range'].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--t-accent);
+  border: 1px solid var(--t-bg);
+  cursor: pointer;
+}
+
+input[type='range'].studio-slider::-moz-range-thumb {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--t-accent);
+  border: 1px solid var(--t-bg);
+  cursor: pointer;
+}
+
+/* ===== Universal Dynamic Theme Mapping (applies across the ENTIRE app!) ===== */
+html[data-theme-active='1'] .bg-\[\#0D0D0F\],
+html[data-theme-active='1'] .bg-\[\#111114\],
+html[data-theme-active='1'] .bg-\[\#121215\],
+html[data-theme-active='1'] .bg-\[\#111113\] {
+  background-color: var(--t-bg) !important;
+}
+
+html[data-theme-active='1'] .bg-\[\#18181B\],
+html[data-theme-active='1'] .bg-\[\#1b1b1f\],
+html[data-theme-active='1'] .bg-\[\#1a1a1f\] {
+  background-color: var(--t-panel) !important;
+}
+
+html[data-theme-active='1'] .bg-\[\#141417\],
+html[data-theme-active='1'] .bg-\[\#141416\],
+html[data-theme-active='1'] .bg-\[\#16161b\],
+html[data-theme-active='1'] .bg-\[\#131316\] {
+  background-color: var(--t-panel-alt) !important;
+}
+
+html[data-theme-active='1'] .bg-\[\#1d1d22\],
+html[data-theme-active='1'] .bg-\[\#1e1e23\],
+html[data-theme-active='1'] .bg-\[\#1F1F24\],
+html[data-theme-active='1'] .bg-\[\#222227\],
+html[data-theme-active='1'] .bg-\[\#23232a\],
+html[data-theme-active='1'] .bg-\[\#26262c\],
+html[data-theme-active='1'] .bg-\[\#2a2a31\] {
+  background-color: var(--t-panel-elevated) !important;
+}
+
+html[data-theme-active='1'] .border-white\/10,
+html[data-theme-active='1'] .border-white\/12,
+html[data-theme-active='1'] .border-white\/15,
+html[data-theme-active='1'] .border-white\/20,
+html[data-theme-active='1'] .border-white\/8,
+html[data-theme-active='1'] .border-white\/6,
+html[data-theme-active='1'] .divide-white\/\[0\.04\] > :not(:first-child) {
+  border-color: var(--t-border) !important;
+}
+
+html[data-theme-active='1'] .text-white,
+html[data-theme-active='1'] .text-zinc-100,
+html[data-theme-active='1'] .text-zinc-200 {
+  color: var(--t-text) !important;
+}
+
+html[data-theme-active='1'] .text-zinc-300,
+html[data-theme-active='1'] .text-zinc-400,
+html[data-theme-active='1'] .text-zinc-500 {
+  color: var(--t-text-muted) !important;
+}
+
+html[data-theme-active='1'] .bg-\[\#E5A93C\] {
+  background-color: var(--t-accent) !important;
+}
+html[data-theme-active='1'] .text-\[\#E5A93C\] {
+  color: var(--t-accent) !important;
+}
+html[data-theme-active='1'] .border-\[\#E5A93C\],
+html[data-theme-active='1'] .border-b-\[\#E5A93C\],
+html[data-theme-active='1'] .border-t-\[\#E5A93C\] {
+  border-color: var(--t-accent) !important;
+}
+html[data-theme-active='1'] .accent-\[\#E5A93C\] {
+  accent-color: var(--t-accent) !important;
+}
