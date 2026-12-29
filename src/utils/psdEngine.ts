@@ -760,24 +760,14 @@ function detectShapeLayerInfo(layer: Layer): { isShape: boolean; fillColor?: str
 
 async function canvasToPreviewUrl(
   source: HTMLCanvasElement,
-  scaleX: number,
-  scaleY: number,
+  _scaleX: number,
+  _scaleY: number,
   mime: 'image/png' | 'image/jpeg' = 'image/png',
-  quality = 0.88
+  quality = 0.94
 ): Promise<string | undefined> {
   try {
-    const pw = Math.max(2, Math.round(source.width * Math.min(1, scaleX)));
-    const ph = Math.max(2, Math.round(source.height * Math.min(1, scaleY)));
-    let target = source;
-    if (pw !== source.width || ph !== source.height) {
-      const scaled = document.createElement('canvas');
-      scaled.width = pw;
-      scaled.height = ph;
-      const ctx = scaled.getContext('2d');
-      if (!ctx) return undefined;
-      ctx.drawImage(source, 0, 0, pw, ph);
-      target = scaled;
-    }
+    // Always preserve 100% original native resolution so layers never blur when zooming in
+    const target = source;
     const blob = await new Promise<Blob | null>((res) =>
       target.toBlob(res, mime, quality)
     );
@@ -794,13 +784,13 @@ async function canvasToPreviewUrl(
 
 function canvasToMaskDataUrl(
   source: HTMLCanvasElement,
-  scaleX: number,
-  scaleY: number,
-  maxDim = 900
+  _scaleX: number,
+  _scaleY: number,
+  maxDim = 2400
 ): string | undefined {
   try {
-    const rawW = Math.max(2, Math.round(source.width * Math.min(1, scaleX)));
-    const rawH = Math.max(2, Math.round(source.height * Math.min(1, scaleY)));
+    const rawW = Math.max(2, source.width);
+    const rawH = Math.max(2, source.height);
     const capScale = Math.min(1, maxDim / Math.max(rawW, rawH));
     const pw = Math.max(2, Math.round(rawW * capScale));
     const ph = Math.max(2, Math.round(rawH * capScale));

@@ -26,6 +26,7 @@ export interface OrigLayerTransformState {
   textScaleX: number;
   textScaleY: number;
   lockedRect?: { x: number; y: number; width: number; height: number };
+  clippedPhoto?: NonNullable<AlbumLayer['clippedPhoto']>;
   perspectiveCorners?: QuadCorners;
   brushStrokes?: BrushStrokePath[];
   brushOrigBox?: { x: number; y: number; w: number; h: number };
@@ -45,6 +46,7 @@ export interface ActiveTransformDrag {
 export interface TransformSession {
   targetIds: string[];
   isMulti: boolean;
+  photoOnly?: boolean;
   origBox: TransformBox;
   curBox: TransformBox;
   origLayerStates: Map<string, OrigLayerTransformState>;
@@ -117,6 +119,47 @@ function cloneQuad(q: QuadCorners): QuadCorners {
   };
 }
 
+function getClippedPhotoSheetBox(l: AlbumLayer): { x: number; y: number; w: number; h: number } | null {
+  const cp = l.clippedPhoto;
+  if (!cp) return null;
+  if (cp.lockedRect) {
+    return {
+      x: cp.lockedRect.x,
+      y: cp.lockedRect.y,
+      w: Math.max(4, cp.lockedRect.width),
+      h: Math.max(4, cp.lockedRect.height),
+    };
+  }
+  const natW = Math.max(1, cp.naturalWidth || l.width);
+  const natH = Math.max(1, cp.naturalHeight || l.height);
+  const natRatio = natW / natH;
+  const boxRatio = l.width / Math.max(1, l.height);
+  let baseW = l.width;
+  let baseH = l.height;
+  if (cp.fitMode === 'cover') {
+    if (natRatio > boxRatio) {
+      baseH = l.height;
+      baseW = l.height * natRatio;
+    } else {
+      baseW = l.width;
+      baseH = l.width / natRatio;
+    }
+  } else {
+    if (natRatio > boxRatio) {
+      baseW = l.width;
+      baseH = l.width / natRatio;
+    } else {
+      baseH = l.height;
+      baseW = l.height * natRatio;
+    }
+  }
+  const drawW = Math.max(4, baseW * (cp.scale || 1));
+  const drawH = Math.max(4, baseH * (cp.scale || 1));
+  const offsetX = (l.width - drawW) / 2 + (cp.panX || 0) * l.width * 0.5;
+  const offsetY = (l.height - drawH) / 2 + (cp.panY || 0) * l.height * 0.5;
+  return { x: l.x + offsetX, y: l.y + offsetY, w: drawW, h: drawH };
+}
+
 export function snapshotLayerState(l: AlbumLayer): OrigLayerTransformState {
   const brushOrigBox =
     l.type === 'brush' && l.brushStrokes?.length
@@ -134,6 +177,7 @@ export function snapshotLayerState(l: AlbumLayer): OrigLayerTransformState {
     textScaleX: l.textScaleX ?? 1,
     textScaleY: l.textScaleY ?? 1,
     ...(l.clippedPhoto?.lockedRect ? { lockedRect: { ...l.clippedPhoto.lockedRect } } : {}),
+    ...(l.clippedPhoto ? { clippedPhoto: { ...l.clippedPhoto } } : {}),
     ...(l.perspectiveCorners ? { perspectiveCorners: cloneQuad(l.perspectiveCorners) } : {}),
     ...(l.brushStrokes?.length ? { brushStrokes: cloneStrokes(l.brushStrokes) } : {}),
     ...(brushOrigBox ? { brushOrigBox } : {}),
@@ -203,16 +247,43 @@ export function computeLayersTightBox(layers: AlbumLayer[]): TransformBox | null
   };
 }
 
-/** Initialize a brand-new Free Transform session for selected unlocked non-background layers (including brush layers!) */
+/** Initialize a brand-new Free Transform session for selected unlocked non-background layers (including brush layers & isolated clipped photos!) */
 export function createTransformSession(
   allLayers: AlbumLayer[],
-  selectedLayerIds: string[]
+  selectedLayerIds: string[],
+  clipTarget: 'slot' | 'photo' = 'slot'
 ): TransformSession | null {
   const selSet = new Set(selectedLayerIds);
   const targets = allLayers.filter(
     (l) => selSet.has(l.id) && l.visible && !l.locked && l.type !== 'background'
   );
   if (targets.length === 0) return null;
+
+  // When a clip_box's embedded clippedPhoto is specifically selected, transform ONLY the photo — NEVER the base shape box!
+  if (
+    clipTarget === 'photo' &&
+    targets.length === 1 &&
+    targets[0].type === 'clip_box' &&
+    targets[0].clippedPhoto
+  ) {
+    const t = targets[0];
+    const pBox = getClippedPhotoSheetBox(t);
+    if (pBox) {
+      const box: TransformBox = { x: pBox.x, y: pBox.y, w: pBox.w, h: pBox.h, rotation: 0 };
+      const origLayerStates = new Map<string, OrigLayerTransformState>();
+      origLayerStates.set(t.id, snapshotLayerState(t));
+      return {
+        targetIds: [t.id],
+        isMulti: false,
+        photoOnly: true,
+        origBox: { ...box },
+        curBox: { ...box },
+        origLayerStates,
+        activeDrag: null,
+      };
+    }
+  }
+
   const box = computeLayersTightBox(targets);
   if (!box) return null;
 
@@ -224,6 +295,7 @@ export function createTransformSession(
   return {
     targetIds: targets.map((t) => t.id),
     isMulti: targets.length > 1,
+    photoOnly: false,
     origBox: { ...box, ...(box.corners ? { corners: cloneQuad(box.corners) } : {}) },
     curBox: { ...box, ...(box.corners ? { corners: cloneQuad(box.corners) } : {}) },
     origLayerStates,
@@ -749,6 +821,24 @@ export function solveTransformDrag(
   };
 
   drag.startLayerStates.forEach((orig, id) => {
+    if (session.photoOnly && orig.clippedPhoto) {
+      // Strictly transform ONLY the clipped photo inside its shape box — base RAPID_CLIP_BOX stays untouched!
+      layerUpdates.push({
+        id,
+        patch: {
+          clippedPhoto: {
+            ...orig.clippedPhoto,
+            lockedRect: {
+              x: Math.round(nextBox.x),
+              y: Math.round(nextBox.y),
+              width: Math.max(4, Math.round(nextBox.w)),
+              height: Math.max(4, Math.round(nextBox.h)),
+            },
+          },
+        },
+      });
+      return;
+    }
     if (!session.isMulti) {
       const transformedStrokes = transformStrokes(orig, nextCorners);
       const patch: Partial<AlbumLayer> = {

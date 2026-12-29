@@ -541,8 +541,35 @@ export default function App() {
   const [cropEditLayerId, setCropEditLayerId] = useState<string | null>(null);
   const [showGuides, setShowGuides] = useState(true); // Ctrl+H toggles!
   const [showRulers, setShowRulers] = useState(true);
-  const [zoomMode, setZoomMode] = useState<'fit' | 'custom'>('fit');
-  const [zoomPercent, setZoomPercent] = useState(75);
+  // Per-document/tab independent camera state (each sheet and Smart Object tab owns its own zoom mode & percent)
+  const [camerasByDocId, setCamerasByDocId] = useState<
+    Record<string, { mode: 'fit' | 'custom'; percent: number }>
+  >({});
+  const activeCamera = camerasByDocId[activeDocId] || { mode: 'fit' as const, percent: 75 };
+  const zoomMode = activeCamera.mode;
+  const zoomPercent = activeCamera.percent;
+  const setZoomMode = useCallback((mode: 'fit' | 'custom', targetDocId?: string) => {
+    const id = targetDocId || activeDocIdRef.current;
+    if (!id) return;
+    setCamerasByDocId((prev) => {
+      const cur = prev[id] || { mode: 'fit' as const, percent: 75 };
+      if (cur.mode === mode) return prev;
+      return { ...prev, [id]: { ...cur, mode } };
+    });
+  }, []);
+  const setZoomPercent = useCallback(
+    (next: number | ((prev: number) => number), targetDocId?: string) => {
+      const id = targetDocId || activeDocIdRef.current;
+      if (!id) return;
+      setCamerasByDocId((prev) => {
+        const cur = prev[id] || { mode: 'custom' as const, percent: 75 };
+        const val = typeof next === 'function' ? next(cur.percent) : next;
+        if (cur.percent === val && cur.mode === 'custom') return prev;
+        return { ...prev, [id]: { ...cur, mode: 'custom', percent: val } };
+      });
+    },
+    []
+  );
   const [sheetSizeOpen, setSheetSizeOpen] = useState(false);
   const [sheetModalMode, setSheetModalMode] = useState<'resize' | 'new'>('resize');
 
@@ -1558,26 +1585,93 @@ export default function App() {
 
   const handleAlignLayer = useCallback(
     (dir: 'left' | 'centerH' | 'right' | 'top' | 'centerV' | 'bottom') => {
-      if (selectedLayerIds.length === 0) return;
-      const selSet = new Set(selectedLayerIds);
+      const isGroupSelected = activeGroupIds.length > 0 && activeGroupKey !== null;
+      const targetIds = isGroupSelected ? activeGroupIds : selectedLayerIds;
+      if (targetIds.length === 0) return;
+      const selSet = new Set(targetIds);
+
       mutateSheet((prev) => {
         const { workWidth, workHeight } = prev.spec;
+
+        if (isGroupSelected) {
+          // Exact Photoshop 2025 Group Alignment: move the entire group as ONE solid unit!
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const l of prev.layers) {
+            if (!selSet.has(l.id) || !l.visible || l.type === 'background') continue;
+            minX = Math.min(minX, l.x);
+            minY = Math.min(minY, l.y);
+            maxX = Math.max(maxX, l.x + l.width);
+            maxY = Math.max(maxY, l.y + l.height);
+          }
+          if (!isFinite(minX)) return prev;
+
+          const groupW = maxX - minX;
+          const groupH = maxY - minY;
+          let dx = 0;
+          let dy = 0;
+          if (dir === 'left') dx = Math.round(-minX);
+          else if (dir === 'centerH') dx = Math.round((workWidth - groupW) / 2 - minX);
+          else if (dir === 'right') dx = Math.round(workWidth - maxX);
+          else if (dir === 'top') dy = Math.round(-minY);
+          else if (dir === 'centerV') dy = Math.round((workHeight - groupH) / 2 - minY);
+          else if (dir === 'bottom') dy = Math.round(workHeight - maxY);
+
+          if (dx === 0 && dy === 0) return prev;
+          return {
+            ...prev,
+            layers: prev.layers.map((l) => {
+              if (!selSet.has(l.id) || l.type === 'background') return l;
+              const nextLayer: AlbumLayer = { ...l, x: l.x + dx, y: l.y + dy };
+              if (l.type === 'clip_box' && l.clippedPhoto?.lockedRect) {
+                nextLayer.clippedPhoto = {
+                  ...l.clippedPhoto,
+                  lockedRect: {
+                    ...l.clippedPhoto.lockedRect,
+                    x: l.clippedPhoto.lockedRect.x + dx,
+                    y: l.clippedPhoto.lockedRect.y + dy,
+                  },
+                };
+              }
+              return nextLayer;
+            }),
+          };
+        }
+
+        // Multiple ungrouped layers (Ctrl+Click): align relative to the selection's combined bounds (PS 2025)
+        const targets = prev.layers.filter((l) => selSet.has(l.id) && l.type !== 'background');
+        if (targets.length === 0) return prev;
+        let refMinX = 0;
+        let refMinY = 0;
+        let refMaxX = workWidth;
+        let refMaxY = workHeight;
+        if (targets.length >= 2) {
+          refMinX = Math.min(...targets.map((l) => l.x));
+          refMinY = Math.min(...targets.map((l) => l.y));
+          refMaxX = Math.max(...targets.map((l) => l.x + l.width));
+          refMaxY = Math.max(...targets.map((l) => l.y + l.height));
+        }
+        const refCenterX = (refMinX + refMaxX) / 2;
+        const refCenterY = (refMinY + refMaxY) / 2;
+
         return {
           ...prev,
           layers: prev.layers.map((l) => {
             if (!selSet.has(l.id) || l.type === 'background') return l;
-            if (dir === 'left') return { ...l, x: 0 };
-            if (dir === 'centerH') return { ...l, x: Math.round((workWidth - l.width) / 2) };
-            if (dir === 'right') return { ...l, x: workWidth - l.width };
-            if (dir === 'top') return { ...l, y: 0 };
-            if (dir === 'centerV') return { ...l, y: Math.round((workHeight - l.height) / 2) };
-            if (dir === 'bottom') return { ...l, y: workHeight - l.height };
+            if (dir === 'left') return { ...l, x: Math.round(refMinX) };
+            if (dir === 'centerH') return { ...l, x: Math.round(refCenterX - l.width / 2) };
+            if (dir === 'right') return { ...l, x: Math.round(refMaxX - l.width) };
+            if (dir === 'top') return { ...l, y: Math.round(refMinY) };
+            if (dir === 'centerV') return { ...l, y: Math.round(refCenterY - l.height / 2) };
+            if (dir === 'bottom') return { ...l, y: Math.round(refMaxY - l.height) };
             return l;
           }),
         };
       }, true);
     },
-    [mutateSheet, selectedLayerIds]
+    [activeGroupIds, activeGroupKey, mutateSheet, selectedLayerIds]
   );
 
   const handleAddTextLayer = useCallback(() => {
@@ -1854,13 +1948,13 @@ export default function App() {
       setSelectedLayerIds([]);
       setSelectedClipTarget('slot');
       setCropEditLayerId(null);
-      setZoomMode('fit');
+      setZoomMode('fit', blank.id);
       pushToast(
         `Created empty PSD "${title}" (${spec.widthInches}×${spec.heightInches} in @ ${spec.dpi} DPI)`,
         'success'
       );
     },
-    [pushToast]
+    [pushToast, setZoomMode]
   );
 
   // Close specific PSD tab and revoke its temporary blob URLs!
@@ -1922,7 +2016,12 @@ export default function App() {
       setSelectedLayerIds([]);
       setSelectedClipTarget('slot');
       setCropEditLayerId(null);
-      setZoomMode('fit');
+      setCamerasByDocId((prev) => {
+        if (!(docId in prev)) return prev;
+        const next = { ...prev };
+        delete next[docId];
+        return next;
+      });
     },
     []
   );
@@ -2407,10 +2506,10 @@ export default function App() {
       setSelectedClipTarget('slot');
       setSelectionPath(null);
       setCropEditLayerId(null);
-      setZoomMode('fit');
+      setZoomMode('fit', soDoc.id);
       pushToast(`Opened full-res Smart Object "${soDoc.title}". Press Ctrl+S to save losslessly.`, 'info');
     },
-    [pushToast]
+    [pushToast, setZoomMode]
   );
 
   // Save edited Smart Object back to its parent sheet losslessly at FULL native resolution!
@@ -5402,7 +5501,10 @@ export default function App() {
         setSelectedLayerIds([]);
         setSelectedClipTarget('slot');
         setCropEditLayerId(null);
-        setZoomMode('fit');
+        const openedId = existingMatch ? existingMatch.id : newDoc.id;
+        if (!existingMatch) {
+          setZoomMode('fit', openedId);
+        }
         pushToast(
           placed.length > 0
             ? `Opened "${docTitle}" · ${placed.length} matching photos clipped`
@@ -5547,7 +5649,51 @@ export default function App() {
       }
       const chosen = selected.slice(0, 9);
       const boxes = buildLayoutClipBoxes(chosen.length, side, options, sheet.spec);
-      const clippedBoxes = clipPhotosIntoBoxes(boxes, chosen, clipAsSmartObject);
+      const total = boxes.length;
+      const decoupledLayers: AlbumLayer[] = [];
+      let topClippedId: string | null = null;
+      const dpi = sheet.spec.dpi;
+
+      boxes.forEach((box, idx) => {
+        // Keep base shape box completely clean & independent
+        decoupledLayers.push({ ...box, clippedPhoto: null });
+        const photo = chosen[total - 1 - idx];
+        if (!photo) return;
+        const fitted = computeFittedImageRect(
+          photo.width,
+          photo.height,
+          box.width,
+          box.height,
+          'cover',
+          1,
+          0,
+          0
+        );
+        const clippedImg: AlbumLayer = {
+          id: `img-clip-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          name: photo.name,
+          type: 'image',
+          x: Math.round(box.x + fitted.offsetX),
+          y: Math.round(box.y + fitted.offsetY),
+          width: Math.max(4, Math.round(fitted.drawW)),
+          height: Math.max(4, Math.round(fitted.drawH)),
+          ...DEFAULT_LAYER_STYLE,
+          isClippingMask: true,
+          imageSrc: photo.src,
+          nativeSrc: photo.src,
+          sourcePhotoId: photo.id,
+          naturalWidth: photo.width,
+          naturalHeight: photo.height,
+          isSmartObject: clipAsSmartObject,
+          smartObjectData: clipAsSmartObject
+            ? createInitialSmartDoc(photo.name, photo.src, photo.width, photo.height, dpi)
+            : undefined,
+          // Keep psdGroupPath matching side folder for tidy Layers Panel organization without coupling click selection!
+          ...(box.psdGroupPath ? { psdGroupPath: [...box.psdGroupPath] } : {}),
+        };
+        decoupledLayers.push(clippedImg);
+        topClippedId = clippedImg.id;
+      });
 
       setManualUnusedIds((s) => {
         const next = new Set(s);
@@ -5557,16 +5703,18 @@ export default function App() {
       mutateSheet(
         (prev) => ({
           ...prev,
-          layers: insertBuilderBoxesBySide(prev.layers, clippedBoxes, side),
+          layers: insertBuilderBoxesBySide(prev.layers, decoupledLayers, side),
         }),
         true
       );
-      setSelectedLayerIds(clippedBoxes.map((b) => b.id));
+      setActiveGroupKey(null);
+      setActiveGroupIds([]);
+      setSelectedLayerIds(topClippedId ? [topClippedId] : []);
       setSelectedClipTarget('slot');
       pushToast(
         selected.length > 9
           ? `Clipped first 9 of ${selected.length} images on ${side.toUpperCase()} half`
-          : `Created ${clippedBoxes.length}-box layout & clipped ${chosen.length} image(s) on ${side.toUpperCase()} half`,
+          : `Created ${boxes.length}-box layout & clipped ${chosen.length} image(s) on ${side.toUpperCase()} half`,
         selected.length > 9 ? 'warning' : 'success'
       );
     },
@@ -6989,7 +7137,45 @@ export default function App() {
       else if (e.key === 'ArrowDown') ndy = step;
 
       if (ndx !== 0 || ndy !== 0) {
+        if (tool === 'transform') return;
         e.preventDefault();
+        if (selectedClipTarget === 'photo' && selectedLayerIds.length === 1) {
+          const target = latestSheetRef.current.layers.find((l) => l.id === selectedLayerIds[0]);
+          if (target && target.type === 'clip_box' && target.clippedPhoto && !target.locked) {
+            const cp = target.clippedPhoto;
+            const baseRect = cp.lockedRect
+              ? { ...cp.lockedRect }
+              : (() => {
+                  const f = computeFittedImageRect(
+                    cp.naturalWidth || target.width,
+                    cp.naturalHeight || target.height,
+                    target.width,
+                    target.height,
+                    cp.fitMode,
+                    cp.scale,
+                    cp.panX,
+                    cp.panY
+                  );
+                  return { x: target.x + f.offsetX, y: target.y + f.offsetY, width: f.drawW, height: f.drawH };
+                })();
+            handleUpdateLayer(
+              target.id,
+              {
+                clippedPhoto: {
+                  ...cp,
+                  lockedRect: {
+                    x: Math.round(baseRect.x + ndx),
+                    y: Math.round(baseRect.y + ndy),
+                    width: Math.max(4, Math.round(baseRect.width)),
+                    height: Math.max(4, Math.round(baseRect.height)),
+                  },
+                },
+              },
+              true
+            );
+            return;
+          }
+        }
         const selSet = new Set(selectedLayerIds);
         const moves = latestSheetRef.current.layers
           .filter((l) => selSet.has(l.id) && !l.locked && l.type !== 'background')
@@ -7000,7 +7186,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCommitTransform, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handleRedo, handleResetColors, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, mutateSheet, selectedLayerIds, selectionPath, tool]);
+  }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCommitTransform, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handleRedo, handleResetColors, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, handleUpdateLayer, mutateSheet, selectedClipTarget, selectedLayerIds, selectionPath, tool]);
 
   const contextLayer = sheet.layers.find((l) => l.id === contextMenu.layerId) || null;
   const stackedLayers = contextMenu.stackedLayerIds
@@ -7344,6 +7530,8 @@ export default function App() {
                   pushToast('Smart Object rasterized to normal editable layer.', 'success');
                 }}
                 onRubberBandSelect={(ids, mode) => {
+                  setActiveGroupKey(null);
+                  setActiveGroupIds([]);
                   if (mode === 'replace') {
                     setSelectedLayerIds(ids);
                   } else if (mode === 'add') {
