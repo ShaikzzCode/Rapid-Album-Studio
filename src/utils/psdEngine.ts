@@ -23,6 +23,8 @@ import {
 } from '../data/demoLibrary';
 import { renderBrushStrokesToContext } from './brushEngine';
 import { isPFixModified, renderPFixToCanvas } from './pfixEngine';
+import { getSmartObjectBuffer } from './smartObjectStore';
+import { bakePerspectiveWarpToCanvas, isPerspectiveIdentity } from './homography';
 export { renderBrushStrokesToContext } from './brushEngine';
 
 const CLIP_BOX_V_REGEX = /RAPID_CLIP_BOX_V/i;
@@ -975,6 +977,7 @@ export async function loadPsdTemplateToLayers(
     skipLayerImageData: false,
     skipCompositeImageData: true,
     skipThumbnail: true,
+    useImageData: false,
   });
 
   const psdW = psd.width || targetW;
@@ -1109,6 +1112,11 @@ export async function loadPsdTemplateToLayers(
       maskedCanvas.height = 0;
     }
 
+    const isSmart = Boolean(layer.placedLayer);
+    const smartObjectData = isSmart
+      ? await parseLinkedSmartObjectSheet(layer, psd.linkedFiles, psd.imageResources?.resolutionInfo?.horizontalResolution || 250)
+      : undefined;
+
     layers.push({
       id: `lyr-${key}-${Math.random().toString(36).slice(2, 6)}`,
       name,
@@ -1127,6 +1135,8 @@ export async function loadPsdTemplateToLayers(
       blendMode,
       visible: !layer.hidden,
       isClippingMask: Boolean(layer.clipping),
+      isSmartObject: isSmart,
+      ...(smartObjectData ? { smartObjectData } : {}),
       imageSrc,
       textContent: layer.text?.text,
       fontSize: layer.text?.style?.fontSize
@@ -1174,6 +1184,7 @@ export async function loadLayoutPsdAsLayers(
     skipLayerImageData: false,
     skipCompositeImageData: true,
     skipThumbnail: true,
+    useImageData: false,
   });
 
   const psdW = psd.width || targetW / 2;
@@ -1264,6 +1275,10 @@ export async function loadLayoutPsdAsLayers(
         clippedPhoto: null,
       });
     } else {
+      const isSmart = Boolean(layer.placedLayer);
+      const smartObjectData = isSmart
+        ? await parseLinkedSmartObjectSheet(layer, psd.linkedFiles, psd.imageResources?.resolutionInfo?.horizontalResolution || 250)
+        : undefined;
       out.push({
         id: `lay-lyr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name,
@@ -1282,6 +1297,8 @@ export async function loadLayoutPsdAsLayers(
         blendMode,
         visible: !layer.hidden,
         isClippingMask: Boolean(layer.clipping),
+        isSmartObject: isSmart,
+        ...(smartObjectData ? { smartObjectData } : {}),
         imageSrc: previewSrc,
         textContent: layer.text?.text,
         fontSize: layer.text?.style?.fontSize
@@ -1543,9 +1560,18 @@ function renderTextCanvas(layer: AlbumLayer, scaleX: number, scaleY: number): HT
   const lines = (layer.textContent || '').split('\n');
   const lineH = fontSize * (layer.lineHeight || 1.15);
   const startY = h / 2 - ((lines.length - 1) * lineH) / 2;
+  ctx.save();
+  const tsx = layer.textScaleX ?? 1;
+  const tsy = layer.textScaleY ?? 1;
+  if (tsx !== 1 || tsy !== 1) {
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(tsx, tsy);
+    ctx.translate(-w / 2, -h / 2);
+  }
   lines.forEach((line, i) => {
     ctx.fillText(line, textX, startY + i * lineH);
   });
+  ctx.restore();
   return c;
 }
 
@@ -1555,6 +1581,451 @@ function makeUuid(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+async function resolveFullResDrawSource(
+  fallbackSrc: string,
+  smartObjectKey?: string,
+  nativeSrc?: string
+): Promise<{
+  source: HTMLImageElement | HTMLCanvasElement | ImageBitmap | null;
+  rawUrl: string;
+  naturalWidth: number;
+  naturalHeight: number;
+}> {
+  const soBuf = getSmartObjectBuffer(smartObjectKey);
+  if (soBuf) {
+    if (soBuf.canvas && soBuf.canvas.width > 0 && soBuf.canvas.height > 0) {
+      return {
+        source: soBuf.canvas,
+        rawUrl: soBuf.objectUrl || nativeSrc || fallbackSrc,
+        naturalWidth: soBuf.width,
+        naturalHeight: soBuf.height,
+      };
+    }
+    if (soBuf.bitmap && soBuf.bitmap.width > 0 && soBuf.bitmap.height > 0) {
+      return {
+        source: soBuf.bitmap,
+        rawUrl: soBuf.objectUrl || nativeSrc || fallbackSrc,
+        naturalWidth: soBuf.width,
+        naturalHeight: soBuf.height,
+      };
+    }
+    if (soBuf.objectUrl) {
+      const im = await loadImage(soBuf.objectUrl);
+      if (im) {
+        return {
+          source: im,
+          rawUrl: soBuf.objectUrl,
+          naturalWidth: im.naturalWidth || soBuf.width,
+          naturalHeight: im.naturalHeight || soBuf.height,
+        };
+      }
+    }
+  }
+  const preferred = nativeSrc || fallbackSrc;
+  const img = await loadImage(preferred);
+  if (img) {
+    return {
+      source: img,
+      rawUrl: preferred,
+      naturalWidth: img.naturalWidth,
+      naturalHeight: img.naturalHeight,
+    };
+  }
+  if (preferred !== fallbackSrc) {
+    const fb = await loadImage(fallbackSrc);
+    if (fb) {
+      return {
+        source: fb,
+        rawUrl: fallbackSrc,
+        naturalWidth: fb.naturalWidth,
+        naturalHeight: fb.naturalHeight,
+      };
+    }
+  }
+  return { source: null, rawUrl: fallbackSrc, naturalWidth: 0, naturalHeight: 0 };
+}
+
+/**
+ * Builds an 8-bit grayscale Photoshop-compatible Layer Mask canvas combining
+ * layer.layerMaskSrc (e.g., from @imgly/background-removal) + painted maskBrushStrokes.
+ */
+async function buildFullLayerMaskCanvas(
+  layer: AlbumLayer,
+  lw: number,
+  lh: number,
+  sx: number,
+  sy: number
+): Promise<HTMLCanvasElement> {
+  const tw = Math.max(2, Math.round(lw));
+  const th = Math.max(2, Math.round(lh));
+  const mc = document.createElement('canvas');
+  mc.width = tw;
+  mc.height = th;
+  const mCtx = mc.getContext('2d')!;
+  mCtx.imageSmoothingEnabled = true;
+  mCtx.imageSmoothingQuality = 'high';
+  mCtx.fillStyle = layer.layerMaskInverted ? '#000000' : '#ffffff';
+  mCtx.fillRect(0, 0, tw, th);
+
+  const hasAffine = Boolean(layer.flipX || layer.flipY || (layer.rotation && Math.abs(layer.rotation) > 0.01));
+  if (hasAffine) {
+    mCtx.save();
+    mCtx.translate(tw / 2, th / 2);
+    if (layer.rotation) mCtx.rotate((layer.rotation * Math.PI) / 180);
+    mCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+    mCtx.translate(-tw / 2, -th / 2);
+  }
+  if (layer.layerMaskSrc) {
+    const mImg = await loadImage(layer.layerMaskSrc);
+    if (mImg) {
+      mCtx.drawImage(mImg, 0, 0, tw, th);
+    }
+  }
+  if (layer.maskBrushStrokes?.length) {
+    renderBrushStrokesToContext(mCtx, layer.maskBrushStrokes, sx, sy);
+  }
+  if (hasAffine) {
+    mCtx.restore();
+  }
+  return mc;
+}
+
+/**
+ * Applies a layer's non-destructive mask (layerMaskSrc + brush strokes) onto a scratch canvas
+ * via destination-in alpha compositing, honoring layerMaskEnabled === false!
+ */
+async function applyLayerMaskToCanvas(
+  targetCtx: CanvasRenderingContext2D,
+  lw: number,
+  lh: number,
+  layer: AlbumLayer,
+  sx: number,
+  sy: number
+): Promise<void> {
+  if (!layer.hasLayerMask || layer.layerMaskEnabled === false) return;
+  const mCanvas = await buildFullLayerMaskCanvas(layer, lw, lh, sx, sy);
+  const mCtx = mCanvas.getContext('2d');
+  if (mCtx) {
+    const mData = mCtx.getImageData(0, 0, mCanvas.width, mCanvas.height);
+    const md = mData.data;
+    for (let i = 0; i < md.length; i += 4) {
+      const lum = Math.round(md[i] * 0.299 + md[i + 1] * 0.587 + md[i + 2] * 0.114);
+      const effA = Math.round((lum * md[i + 3]) / 255);
+      md[i] = 255;
+      md[i + 1] = 255;
+      md[i + 2] = 255;
+      md[i + 3] = effA;
+    }
+    mCtx.putImageData(mData, 0, 0);
+    targetCtx.save();
+    targetCtx.globalCompositeOperation = 'destination-in';
+    targetCtx.drawImage(mCanvas, 0, 0, lw, lh);
+    targetCtx.restore();
+  }
+  mCanvas.width = 0;
+  mCanvas.height = 0;
+}
+
+let smartObjectExportDepth = 0;
+let smartObjectImportDepth = 0;
+
+/**
+ * Recursively parses a matching embedded PSD/PSB Smart Object from psd.linkedFiles
+ * so opening a PSD with multi-layer Smart Objects supports full bi-directional editing!
+ */
+async function parseLinkedSmartObjectSheet(
+  layer: Layer,
+  linkedFiles: LinkedFile[] | undefined,
+  defaultDpi = 250
+): Promise<AlbumSheet | undefined> {
+  if (!layer.placedLayer || !linkedFiles?.length || smartObjectImportDepth >= 2) return undefined;
+  const targetId = layer.placedLayer.id || layer.placedLayer.placed;
+  const lf = linkedFiles.find(
+    (f) => f.id === targetId || (layer.placedLayer?.placed && f.id === layer.placedLayer.placed)
+  );
+  if (!lf?.data || lf.data.byteLength < 26) return undefined;
+
+  // Check magic signature "8BPS" (PSD / PSB binary)
+  const isPsdMagic =
+    lf.data[0] === 0x38 &&
+    lf.data[1] === 0x42 &&
+    lf.data[2] === 0x50 &&
+    lf.data[3] === 0x53;
+  const isPsdType =
+    lf.type === '8BPS' ||
+    lf.type === 'psd ' ||
+    /\.(psd|psb)$/i.test(lf.name || '');
+  if (!isPsdMagic && !isPsdType) return undefined;
+
+  smartObjectImportDepth++;
+  try {
+    const copy = new Uint8Array(lf.data.byteLength);
+    copy.set(lf.data);
+    const subPsd = readPsd(copy.buffer, {
+      skipLayerImageData: false,
+      skipCompositeImageData: true,
+      skipThumbnail: true,
+      useImageData: false,
+    });
+    const sw = Math.max(16, subPsd.width || 1200);
+    const sh = Math.max(16, subPsd.height || 1200);
+    const dpi = subPsd.imageResources?.resolutionInfo?.horizontalResolution || defaultDpi;
+    const rawEntries: Array<{ layer: Layer; key: string; groupPath: string[] }> = [];
+    walkLayersWithGroups(subPsd.children, (sl, key, gp) => {
+      rawEntries.push({ layer: sl, key, groupPath: gp });
+    });
+    const subLayers: AlbumLayer[] = [];
+    for (const { layer: sl, key, groupPath } of rawEntries) {
+      const rw = Math.max(2, (sl.right ?? sw) - (sl.left ?? 0));
+      const rh = Math.max(2, (sl.bottom ?? sh) - (sl.top ?? 0));
+      const { canvas: maskedCanvas, hasVisiblePixels } = buildMaskedPreviewCanvas(sl);
+      const imageSrc =
+        maskedCanvas && hasVisiblePixels
+          ? await canvasToPreviewUrl(maskedCanvas, 1, 1, 'image/png')
+          : undefined;
+      if (maskedCanvas && maskedCanvas !== sl.canvas) {
+        maskedCanvas.width = 0;
+        maskedCanvas.height = 0;
+      }
+      const nestedSo = sl.placedLayer
+        ? await parseLinkedSmartObjectSheet(sl, subPsd.linkedFiles, dpi)
+        : undefined;
+      subLayers.push({
+        id: `so-lyr-${key}-${Math.random().toString(36).slice(2, 6)}`,
+        name: sl.name || 'Layer',
+        type: sl.text && !imageSrc ? 'text' : 'image',
+        x: sl.left ?? 0,
+        y: sl.top ?? 0,
+        width: rw,
+        height: rh,
+        ...DEFAULT_LAYER_STYLE,
+        opacity: sl.opacity !== undefined ? Math.round(sl.opacity * 100) : 100,
+        blendMode: mapPsdBlendMode(sl.blendMode),
+        visible: !sl.hidden,
+        isClippingMask: Boolean(sl.clipping),
+        isSmartObject: Boolean(sl.placedLayer),
+        ...(nestedSo ? { smartObjectData: nestedSo } : {}),
+        imageSrc,
+        textContent: sl.text?.text,
+        psdLayerKey: key,
+        psdGroupPath: groupPath,
+      });
+    }
+    return {
+      id: `so-doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: (lf.name || layer.name || 'SmartObject').replace(/\.(psd|psb)$/i, ''),
+      spec: {
+        id: `so-spec-${sw}x${sh}`,
+        label: `${sw}×${sh} px`,
+        widthInches: Number((sw / dpi).toFixed(2)),
+        heightInches: Number((sh / dpi).toFixed(2)),
+        dpi,
+        workWidth: sw,
+        workHeight: sh,
+      },
+      layers: subLayers,
+      guides: [],
+    };
+  } catch {
+    return undefined;
+  } finally {
+    smartObjectImportDepth--;
+  }
+}
+
+/** Ensures ag-psd always receives a real browser HTMLCanvasElement (never OffscreenCanvas). */
+function toHtmlCanvas(
+  source: HTMLCanvasElement | OffscreenCanvas | HTMLImageElement | ImageBitmap | null | undefined
+): HTMLCanvasElement | undefined {
+  if (!source) return undefined;
+  if (typeof HTMLCanvasElement !== 'undefined' && source instanceof HTMLCanvasElement) {
+    return source.width > 0 && source.height > 0 ? source : undefined;
+  }
+  const w =
+    source instanceof HTMLImageElement
+      ? source.naturalWidth || source.width
+      : (source as { width?: number }).width || 0;
+  const h =
+    source instanceof HTMLImageElement
+      ? source.naturalHeight || source.height
+      : (source as { height?: number }).height || 0;
+  if (w < 1 || h < 1) return undefined;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(w);
+  canvas.height = Math.round(h);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return undefined;
+  try {
+    ctx.drawImage(source as CanvasImageSource, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildTransformedQuad(
+  pLeft: number,
+  pTop: number,
+  pW: number,
+  pH: number,
+  transform?: {
+    flipX?: boolean;
+    flipY?: boolean;
+    rotation?: number;
+    perspectiveCorners?: AlbumLayer['perspectiveCorners'];
+  }
+): number[] {
+  const cx = pLeft + pW / 2;
+  const cy = pTop + pH / 2;
+  const sx = transform?.flipX ? -1 : 1;
+  const sy = transform?.flipY ? -1 : 1;
+  const rad = ((transform?.rotation || 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const pc = transform?.perspectiveCorners;
+  const corners: Array<[number, number]> = pc
+    ? [
+        [pc.nw.x - pW / 2, pc.nw.y - pH / 2],
+        [pc.ne.x - pW / 2, pc.ne.y - pH / 2],
+        [pc.se.x - pW / 2, pc.se.y - pH / 2],
+        [pc.sw.x - pW / 2, pc.sw.y - pH / 2],
+      ]
+    : [
+        [-pW / 2, -pH / 2],
+        [pW / 2, -pH / 2],
+        [pW / 2, pH / 2],
+        [-pW / 2, pH / 2],
+      ];
+  const quad: number[] = [];
+  for (const [lx, ly] of corners) {
+    const fx = lx * sx;
+    const fy = ly * sy;
+    quad.push(cx + fx * cos - fy * sin, cy + fx * sin + fy * cos);
+  }
+  return quad;
+}
+
+async function embedSmartObjectPlacedLayer(
+  srcUrl: string,
+  name: string,
+  pLeft: number,
+  pTop: number,
+  pW: number,
+  pH: number,
+  origW: number,
+  origH: number,
+  dpi: number,
+  linkedFiles: LinkedFile[],
+  smartObjectData?: AlbumSheet,
+  transform?: {
+    flipX?: boolean;
+    flipY?: boolean;
+    rotation?: number;
+    perspectiveCorners?: AlbumLayer['perspectiveCorners'];
+  }
+): Promise<Layer['placedLayer'] | undefined> {
+  try {
+    const id = makeUuid();
+    const cleanBase = (name || 'Smart_Object').replace(/\.(jpg|jpeg|png|webp|psd|psb)$/i, '') || 'Smart_Object';
+    let rawBytes: Uint8Array | null = null;
+    let fileType = 'psd ';
+    let fileName = `${cleanBase}.psb`;
+    let docW = Math.max(1, Math.round(origW));
+    let docH = Math.max(1, Math.round(origH));
+
+    // 1. Serialize multi-layer internal Smart Object document as a real embedded .psb binary!
+    if (
+      smartObjectData &&
+      Array.isArray(smartObjectData.layers) &&
+      smartObjectData.layers.length > 0 &&
+      smartObjectExportDepth < 2
+    ) {
+      smartObjectExportDepth++;
+      try {
+        const nestedBuf = await buildSheetPsdBuffer(smartObjectData);
+        if (nestedBuf && nestedBuf.byteLength > 256) {
+          rawBytes = new Uint8Array(nestedBuf);
+          docW = Math.max(1, Math.round(smartObjectData.spec.workWidth || origW));
+          docH = Math.max(1, Math.round(smartObjectData.spec.workHeight || origH));
+        }
+      } catch {
+        rawBytes = null;
+      } finally {
+        smartObjectExportDepth--;
+      }
+    }
+
+    // 2. Guaranteed non-empty fallback: build a genuine 1-layer .psb backed by a standard HTMLCanvasElement!
+    if (!rawBytes && srcUrl) {
+      const img = await loadImage(srcUrl);
+      const innerCanvas = toHtmlCanvas(img);
+      if (innerCanvas) {
+        docW = innerCanvas.width;
+        docH = innerCanvas.height;
+        const internalPsd: Psd = {
+          width: docW,
+          height: docH,
+          channels: 3,
+          bitsPerChannel: 8,
+          colorMode: 3,
+          canvas: innerCanvas,
+          children: [
+            {
+              name: cleanBase,
+              left: 0,
+              top: 0,
+              right: docW,
+              bottom: docH,
+              opacity: 1,
+              blendMode: 'normal',
+              hidden: false,
+              canvas: innerCanvas,
+            },
+          ],
+        };
+        const psbBuf = writePsd(internalPsd, {
+          generateThumbnail: false,
+          invalidateTextLayers: false,
+        });
+        rawBytes = new Uint8Array(psbBuf);
+        fileType = 'psd ';
+        fileName = `${cleanBase}.psb`;
+      } else {
+        // Last resort raw fetch if image decode failed (e.g. CORS)
+        const resp = await fetch(srcUrl);
+        rawBytes = new Uint8Array(await resp.arrayBuffer());
+        const isPng = /\.png$/i.test(name) || srcUrl.startsWith('data:image/png');
+        fileType = isPng ? 'PNGf' : 'JPEG';
+        fileName = name;
+      }
+    }
+
+    if (!rawBytes || rawBytes.byteLength === 0) return undefined;
+
+    linkedFiles.push({
+      id,
+      name: fileName,
+      type: fileType,
+      creator: '8BIM',
+      data: rawBytes,
+    });
+    const quad = buildTransformedQuad(pLeft, pTop, pW, pH, transform);
+    return {
+      id,
+      placed: id,
+      type: 'raster',
+      transform: quad,
+      nonAffineTransform: quad,
+      width: docW,
+      height: docH,
+      resolution: { value: dpi, units: 'Density' },
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 async function buildClippedPhotoPsdLayer(
@@ -1571,18 +2042,18 @@ async function buildClippedPhotoPsdLayer(
   options?: { scaleX?: number; scaleY?: number; hueSat?: HueSaturationAdjustment }
 ): Promise<{ layer: Layer; photoCanvas: HTMLCanvasElement; fitted: ReturnType<typeof computeFittedImageRect> } | null> {
   const baseSrc = cp.pfixOriginalSrc || cp.src;
-  const img = await loadImage(baseSrc);
-  if (!img) return null;
+  const resolved = await resolveFullResDrawSource(baseSrc, cp.smartObjectKey, cp.nativeSrc);
+  if (!resolved.source) return null;
 
-  let drawSource: HTMLImageElement | HTMLCanvasElement = img;
+  let drawSource: HTMLImageElement | HTMLCanvasElement | ImageBitmap = resolved.source;
   const hasPFix = isPFixModified(cp.pfix);
-  if (hasPFix && cp.pfix) {
-    const baked = await renderPFixToCanvas(img, cp.pfix, 0);
+  if (hasPFix && cp.pfix && resolved.source instanceof HTMLImageElement) {
+    const baked = await renderPFixToCanvas(resolved.source, cp.pfix, 0);
     if (baked) drawSource = baked;
   }
 
-  const origW = img.naturalWidth || cp.naturalWidth;
-  const origH = img.naturalHeight || cp.naturalHeight;
+  const origW = resolved.naturalWidth || cp.naturalWidth;
+  const origH = resolved.naturalHeight || cp.naturalHeight;
   let fitted: ReturnType<typeof computeFittedImageRect>;
   let pW: number;
   let pH: number;
@@ -1590,7 +2061,6 @@ async function buildClippedPhotoPsdLayer(
   let pTop: number;
 
   if (cp.lockedRect && options?.scaleX && options?.scaleY) {
-    // Respect unlinked Photoshop box resize: keep clipped photo at its exact locked position & pixel dimensions!
     pLeft = Math.round(cp.lockedRect.x * options.scaleX);
     pTop = Math.round(cp.lockedRect.y * options.scaleY);
     pW = Math.max(2, Math.round(cp.lockedRect.width * options.scaleX));
@@ -1617,6 +2087,8 @@ async function buildClippedPhotoPsdLayer(
   photoCanvas.width = pW;
   photoCanvas.height = pH;
   const pCtx = photoCanvas.getContext('2d')!;
+  pCtx.imageSmoothingEnabled = true;
+  pCtx.imageSmoothingQuality = 'high';
   pCtx.save();
   const hsFilter = hueSatToCssFilter(options?.hueSat);
   if (hsFilter) pCtx.filter = hsFilter;
@@ -1626,40 +2098,21 @@ async function buildClippedPhotoPsdLayer(
   pCtx.restore();
 
   let placedLayer: Layer['placedLayer'] | undefined;
-  if (cp.isSmartObject && !hasPFix) {
-    try {
-      const resp = await fetch(cp.src);
-      const rawBytes = new Uint8Array(await resp.arrayBuffer());
-      const id = makeUuid();
-      const isPng = /\.png$/i.test(cp.photoName);
-      linkedFiles.push({
-        id,
-        name: cp.photoName,
-        type: isPng ? 'PNGf' : 'JPEG',
-        creator: '8BIM',
-        data: rawBytes,
-      });
-      placedLayer = {
-        id,
-        placed: id,
-        type: 'raster',
-        transform: [
-          pLeft,
-          pTop,
-          pLeft + pW,
-          pTop,
-          pLeft + pW,
-          pTop + pH,
-          pLeft,
-          pTop + pH,
-        ],
-        width: origW,
-        height: origH,
-        resolution: { value: dpi, units: 'Density' },
-      };
-    } catch {
-      placedLayer = undefined;
-    }
+  if (cp.isSmartObject && (!hasPFix || (cp.smartObjectData && cp.smartObjectData.layers.length > 0))) {
+    placedLayer = await embedSmartObjectPlacedLayer(
+      resolved.rawUrl,
+      cp.photoName,
+      pLeft,
+      pTop,
+      pW,
+      pH,
+      origW,
+      origH,
+      dpi,
+      linkedFiles,
+      cp.smartObjectData,
+      { flipX: cp.flipX, flipY: cp.flipY, rotation: 0 }
+    );
   }
 
   return {
@@ -1731,7 +2184,7 @@ async function buildOriginalLayoutPsdLayer(
   dpi: number,
   linkedFiles: LinkedFile[],
   layoutCache: Map<string, { psd: Psd; layerMap: Map<string, Layer> }>,
-  buildMaskCanvas: (l: AlbumLayer, lw: number, lh: number, sx: number, sy: number) => HTMLCanvasElement
+  buildMaskCanvas: (l: AlbumLayer, lw: number, lh: number, sx: number, sy: number) => Promise<HTMLCanvasElement>
 ): Promise<Layer[] | null> {
   if (!layer.sourcePsdId || !layer.psdLayerKey) return null;
   let entry = layoutCache.get(layer.sourcePsdId);
@@ -1905,8 +2358,8 @@ async function buildOriginalLayoutPsdLayer(
       bottom: dstT + dstH,
       defaultColor: layer.layerMaskInverted ? 0 : 255,
       positionRelativeToLayer: false,
-      disabled: false,
-      canvas: buildMaskCanvas(layer, dstW, dstH, targetScaleX, targetScaleY),
+      disabled: layer.layerMaskEnabled === false,
+      canvas: await buildMaskCanvas(layer, dstW, dstH, targetScaleX, targetScaleY),
     };
   } else if (orig.mask) {
     const ml = orig.mask.left ?? origL;
@@ -2001,63 +2454,31 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
   compCtx.fillStyle = '#ffffff';
   compCtx.fillRect(0, 0, w, h);
 
-  const buildLayerMaskCanvas = (layer: AlbumLayer, lw: number, lh: number, sx: number, sy: number) => {
-    const mc = document.createElement('canvas');
-    mc.width = Math.max(2, lw);
-    mc.height = Math.max(2, lh);
-    const mCtx = mc.getContext('2d')!;
-    mCtx.fillStyle = layer.layerMaskInverted ? '#000000' : '#ffffff';
-    mCtx.fillRect(0, 0, mc.width, mc.height);
-    if (layer.maskBrushStrokes?.length) {
-      renderBrushStrokesToContext(mCtx, layer.maskBrushStrokes, sx, sy);
-    }
-    return mc;
-  };
+  const buildLayerMaskCanvas = (layer: AlbumLayer, lw: number, lh: number, sx: number, sy: number) =>
+    buildFullLayerMaskCanvas(layer, lw, lh, sx, sy);
 
-  // Paint real composite thumbnail canvas strictly from active sheet.layers (with shadows, strokes, overlays, masks & brush!)
-  for (const layer of sheet.layers) {
-    if (!layer.visible) continue;
-    const left = Math.round(layer.x * scaleX);
-    const top = Math.round(layer.y * scaleY);
-    const lw = Math.max(2, Math.round(layer.width * scaleX));
-    const lh = Math.max(2, Math.round(layer.height * scaleY));
-    const radius = Math.round((layer.cornerRadius || 0) * avgScale);
-
-    if (layer.type === 'background') {
-      compCtx.fillStyle = layer.bgColor || '#ffffff';
-      compCtx.fillRect(0, 0, w, h);
-      if (layer.bgImageSrc) {
-        const bgImg = await loadImage(layer.bgImageSrc);
-        if (bgImg) {
-          const r = computeFittedImageRect(bgImg.naturalWidth, bgImg.naturalHeight, w, h, 'cover');
-          compCtx.drawImage(bgImg, r.offsetX, r.offsetY, r.drawW, r.drawH);
-        }
-      }
-      if (layer.colorOverlay?.enabled) {
-        compCtx.save();
-        compCtx.globalAlpha = layer.colorOverlay.opacity / 100;
-        compCtx.globalCompositeOperation = blendModeToComposite(layer.colorOverlay.blendMode);
-        compCtx.fillStyle = layer.colorOverlay.color;
-        compCtx.fillRect(0, 0, w, h);
-        compCtx.restore();
-      }
-      continue;
-    }
-    if (layer.type === 'brush' && layer.brushStrokes?.length) {
-      compCtx.save();
-      compCtx.globalAlpha = layer.opacity / 100;
-      compCtx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
-      renderBrushStrokesToContext(compCtx, layer.brushStrokes, scaleX, scaleY);
-      compCtx.restore();
-      continue;
-    }
-
-    // Render layer to scratch canvas first so Color Overlay & Layer Mask composite cleanly!
+  // Paint real composite thumbnail canvas strictly matching sheet.layers (clipping stacks, stretched images, perspective warps, shadows, strokes, overlays, masks & brush!)
+  const renderLayerToTmp = async (
+    layer: AlbumLayer,
+    lw: number,
+    lh: number,
+    left: number,
+    top: number,
+    radius: number
+  ): Promise<{ tmp: HTMLCanvasElement; drew: boolean }> => {
     const tmp = document.createElement('canvas');
     tmp.width = lw;
     tmp.height = lh;
     const tCtx = tmp.getContext('2d')!;
     let drew = false;
+
+    if (layer.type === 'brush' && layer.brushStrokes?.length) {
+      tCtx.save();
+      tCtx.translate(-left, -top);
+      renderBrushStrokesToContext(tCtx, layer.brushStrokes, scaleX, scaleY);
+      tCtx.restore();
+      return { tmp, drew: true };
+    }
 
     if (layer.type === 'clip_box') {
       if (layer.clippedPhoto) {
@@ -2144,16 +2565,18 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
             tCtx.clip();
           }
           const crop = layer.imageCrop;
-          const r = computeFittedImageRect(
-            img.naturalWidth || lw,
-            img.naturalHeight || lh,
-            lw,
-            lh,
-            crop?.fitMode || 'contain',
-            crop?.scale ?? 1,
-            crop?.panX ?? 0,
-            crop?.panY ?? 0
-          );
+          const r = crop
+            ? computeFittedImageRect(
+                img.naturalWidth || lw,
+                img.naturalHeight || lh,
+                lw,
+                lh,
+                crop.fitMode || 'cover',
+                crop.scale ?? 1,
+                crop.panX ?? 0,
+                crop.panY ?? 0
+              )
+            : { offsetX: 0, offsetY: 0, drawW: lw, drawH: lh };
           tCtx.save();
           tCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
           tCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
@@ -2176,15 +2599,14 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
         tCtx.fill();
         drew = true;
       }
+      if (layer.brushStrokes?.length) {
+        renderBrushStrokesToContext(tCtx, layer.brushStrokes, scaleX, scaleY);
+        drew = true;
+      }
     }
 
-    if (!drew) {
-      tmp.width = 0;
-      tmp.height = 0;
-      continue;
-    }
+    if (!drew) return { tmp, drew: false };
 
-    // Apply Color Overlay clipped strictly to visible pixels
     if (layer.colorOverlay?.enabled) {
       tCtx.save();
       tCtx.globalCompositeOperation = 'source-atop';
@@ -2194,65 +2616,145 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
       tCtx.restore();
     }
 
-    // Apply real Photoshop Layer Mask (white reveal-all / Alt+Mask black hide-all + painted strokes)
-    if (layer.hasLayerMask) {
-      const mCanvas = buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY);
-      const mData = mCanvas.getContext('2d')!.getImageData(0, 0, mCanvas.width, mCanvas.height);
-      const md = mData.data;
-      for (let i = 0; i < md.length; i += 4) {
-        md[i + 3] = Math.round(md[i] * 0.299 + md[i + 1] * 0.587 + md[i + 2] * 0.114);
-        md[i] = 255;
-        md[i + 1] = 255;
-        md[i + 2] = 255;
-      }
-      mCanvas.getContext('2d')!.putImageData(mData, 0, 0);
-      tCtx.save();
-      tCtx.globalCompositeOperation = 'destination-in';
-      tCtx.drawImage(mCanvas, 0, 0);
-      tCtx.restore();
-      mCanvas.width = 0;
-      mCanvas.height = 0;
+    await applyLayerMaskToCanvas(tCtx, lw, lh, layer, scaleX, scaleY);
+    return { tmp, drew: true };
+  };
+
+  const drawLayerOnto = async (
+    targetCtx: CanvasRenderingContext2D,
+    layer: AlbumLayer,
+    overrideComposite?: GlobalCompositeOperation
+  ) => {
+    const left = Math.round(layer.x * scaleX);
+    const top = Math.round(layer.y * scaleY);
+    const lw = Math.max(2, Math.round(layer.width * scaleX));
+    const lh = Math.max(2, Math.round(layer.height * scaleY));
+    const radius = Math.round((layer.cornerRadius || 0) * avgScale);
+
+    const { tmp, drew } = await renderLayerToTmp(layer, lw, lh, left, top, radius);
+    if (!drew) {
+      tmp.width = 0;
+      tmp.height = 0;
+      return;
     }
 
-    compCtx.save();
-    compCtx.globalAlpha = layer.opacity / 100;
-    compCtx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
+    const hasWarp =
+      Boolean(layer.perspectiveCorners) &&
+      !isPerspectiveIdentity(layer.width, layer.height, layer.perspectiveCorners);
+
+    targetCtx.save();
+    targetCtx.globalAlpha = layer.opacity / 100;
+    targetCtx.globalCompositeOperation = overrideComposite ?? blendModeToComposite(layer.blendMode);
     const hsFilterComp = hueSatToCssFilter(layer.hueSat);
-    if (hsFilterComp) compCtx.filter = hsFilterComp;
-    compCtx.translate(left + lw / 2, top + lh / 2);
-    compCtx.rotate((layer.rotation * Math.PI) / 180);
+    if (hsFilterComp) targetCtx.filter = hsFilterComp;
 
-    if (layer.shadow.enabled) {
+    if (layer.shadow.enabled && !overrideComposite) {
       const sc = hexToRgbObj(layer.shadow.color);
-      compCtx.shadowColor = `rgba(${sc.r},${sc.g},${sc.b},${layer.shadow.opacity / 100})`;
-      compCtx.shadowBlur = layer.shadow.blur * avgScale;
-      compCtx.shadowOffsetX = layer.shadow.offsetX * avgScale;
-      compCtx.shadowOffsetY = layer.shadow.offsetY * avgScale;
+      targetCtx.shadowColor = `rgba(${sc.r},${sc.g},${sc.b},${layer.shadow.opacity / 100})`;
+      targetCtx.shadowBlur = layer.shadow.blur * avgScale;
+      targetCtx.shadowOffsetX = layer.shadow.offsetX * avgScale;
+      targetCtx.shadowOffsetY = layer.shadow.offsetY * avgScale;
     }
-    compCtx.drawImage(tmp, -lw / 2, -lh / 2);
-    compCtx.filter = 'none';
 
-    if (layer.stroke.enabled && layer.stroke.width > 0) {
-      compCtx.shadowColor = 'transparent';
-      compCtx.translate(-lw / 2, -lh / 2);
-      const sw = layer.stroke.width * avgScale;
-      const pos = layer.stroke.position || 'inside';
-      compCtx.lineWidth = pos === 'center' ? sw : sw * 2;
-      compCtx.strokeStyle = layer.stroke.color;
-      if (pos === 'inside') {
-        traceMaskPath(compCtx, lw, lh, layer.maskShape, radius);
-        compCtx.clip();
-        traceMaskPath(compCtx, lw, lh, layer.maskShape, radius);
-        compCtx.stroke();
+    if (hasWarp && layer.perspectiveCorners) {
+      const pc = layer.perspectiveCorners;
+      const scaledCorners = {
+        nw: { x: pc.nw.x * scaleX, y: pc.nw.y * scaleY },
+        ne: { x: pc.ne.x * scaleX, y: pc.ne.y * scaleY },
+        se: { x: pc.se.x * scaleX, y: pc.se.y * scaleY },
+        sw: { x: pc.sw.x * scaleX, y: pc.sw.y * scaleY },
+      };
+      const baked = bakePerspectiveWarpToCanvas(tmp, lw, lh, scaledCorners, 2048);
+      if (baked) {
+        targetCtx.drawImage(baked.canvas, left + baked.offsetX, top + baked.offsetY, baked.width, baked.height);
+        baked.canvas.width = 0;
+        baked.canvas.height = 0;
       } else {
-        traceMaskPath(compCtx, lw, lh, layer.maskShape, radius);
-        compCtx.stroke();
+        targetCtx.drawImage(tmp, left, top);
+      }
+    } else if (layer.type === 'brush') {
+      targetCtx.drawImage(tmp, left, top);
+    } else {
+      targetCtx.translate(left + lw / 2, top + lh / 2);
+      targetCtx.rotate((layer.rotation * Math.PI) / 180);
+      targetCtx.drawImage(tmp, -lw / 2, -lh / 2);
+      targetCtx.filter = 'none';
+
+      if (layer.stroke.enabled && layer.stroke.width > 0 && !overrideComposite) {
+        targetCtx.shadowColor = 'transparent';
+        targetCtx.translate(-lw / 2, -lh / 2);
+        const sw = layer.stroke.width * avgScale;
+        const pos = layer.stroke.position || 'inside';
+        targetCtx.lineWidth = pos === 'center' ? sw : sw * 2;
+        targetCtx.strokeStyle = layer.stroke.color;
+        if (pos === 'inside') {
+          traceMaskPath(targetCtx, lw, lh, layer.maskShape, radius);
+          targetCtx.clip();
+          traceMaskPath(targetCtx, lw, lh, layer.maskShape, radius);
+          targetCtx.stroke();
+        } else {
+          traceMaskPath(targetCtx, lw, lh, layer.maskShape, radius);
+          targetCtx.stroke();
+        }
       }
     }
-    compCtx.restore();
 
+    targetCtx.restore();
     tmp.width = 0;
     tmp.height = 0;
+  };
+
+  for (let i = 0; i < sheet.layers.length; i++) {
+    const layer = sheet.layers[i];
+    if (!layer.visible) continue;
+
+    if (layer.type === 'background') {
+      compCtx.fillStyle = layer.bgColor || '#ffffff';
+      compCtx.fillRect(0, 0, w, h);
+      if (layer.bgImageSrc) {
+        const bgImg = await loadImage(layer.bgImageSrc);
+        if (bgImg) {
+          const r = computeFittedImageRect(bgImg.naturalWidth, bgImg.naturalHeight, w, h, 'cover');
+          compCtx.drawImage(bgImg, r.offsetX, r.offsetY, r.drawW, r.drawH);
+        }
+      }
+      if (layer.colorOverlay?.enabled) {
+        compCtx.save();
+        compCtx.globalAlpha = layer.colorOverlay.opacity / 100;
+        compCtx.globalCompositeOperation = blendModeToComposite(layer.colorOverlay.blendMode);
+        compCtx.fillStyle = layer.colorOverlay.color;
+        compCtx.fillRect(0, 0, w, h);
+        compCtx.restore();
+      }
+      continue;
+    }
+
+    // Collect any consecutive visible clipping-mask layers directly above this base layer!
+    const clippedRun: AlbumLayer[] = [];
+    let j = i + 1;
+    while (j < sheet.layers.length && sheet.layers[j].isClippingMask) {
+      if (sheet.layers[j].visible) clippedRun.push(sheet.layers[j]);
+      j++;
+    }
+
+    if (clippedRun.length > 0 && !layer.isClippingMask) {
+      const grpCanvas = document.createElement('canvas');
+      grpCanvas.width = w;
+      grpCanvas.height = h;
+      const gCtx = grpCanvas.getContext('2d')!;
+      await drawLayerOnto(gCtx, layer);
+      for (const cl of clippedRun) {
+        await drawLayerOnto(gCtx, cl, 'source-atop');
+      }
+      compCtx.save();
+      compCtx.drawImage(grpCanvas, 0, 0);
+      compCtx.restore();
+      grpCanvas.width = 0;
+      grpCanvas.height = 0;
+      i = j - 1;
+    } else if (!layer.isClippingMask) {
+      await drawLayerOnto(compCtx, layer);
+    }
   }
 
   // LOSSLESS SYNC PATH for loaded PSDs (HONORS DELETIONS & BG CHANGES!)
@@ -2442,7 +2944,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
           const mlTop = origLayer.top ?? mlTopNew;
           const mlw = Math.max(2, (origLayer.right ?? mlLeftNew + mlWNew) - mlLeft);
           const mlh = Math.max(2, (origLayer.bottom ?? mlTopNew + mlHNew) - mlTop);
-          const maskCanvas = buildLayerMaskCanvas(matched, mlw, mlh, origScaleX, origScaleY);
+          const maskCanvas = await buildLayerMaskCanvas(matched, mlw, mlh, origScaleX, origScaleY);
           origLayer.mask = {
             left: mlLeft,
             top: mlTop,
@@ -2450,7 +2952,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
             bottom: mlTop + mlh,
             defaultColor: matched.layerMaskInverted ? 0 : 255,
             positionRelativeToLayer: false,
-            disabled: false,
+            disabled: matched.layerMaskEnabled === false,
             canvas: maskCanvas,
           };
         }
@@ -2742,16 +3244,18 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
               if (baked) drawSrc = baked;
             }
             const crop = layer.imageCrop;
-            const r = computeFittedImageRect(
-              img.naturalWidth || lw,
-              img.naturalHeight || lh,
-              lw,
-              lh,
-              crop?.fitMode || 'contain',
-              crop?.scale ?? 1,
-              crop?.panX ?? 0,
-              crop?.panY ?? 0
-            );
+            const r = crop
+              ? computeFittedImageRect(
+                  img.naturalWidth || lw,
+                  img.naturalHeight || lh,
+                  lw,
+                  lh,
+                  crop.fitMode || 'cover',
+                  crop.scale ?? 1,
+                  crop.panX ?? 0,
+                  crop.panY ?? 0
+                )
+              : { offsetX: 0, offsetY: 0, drawW: lw, drawH: lh };
             iCtx.save();
             iCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
             iCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
@@ -2771,6 +3275,40 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
             iCtx.restore();
           }
         }
+        let placedLayerStandalone: Layer['placedLayer'] | undefined;
+        if (
+          layer.isSmartObject &&
+          layer.imageSrc &&
+          (!isPFixModified(layer.pfix) ||
+            (layer.smartObjectData && layer.smartObjectData.layers.length > 0))
+        ) {
+          const resolvedSo = await resolveFullResDrawSource(
+            layer.imageSrc,
+            layer.smartObjectKey,
+            layer.nativeSrc
+          );
+          if (resolvedSo.rawUrl) {
+            placedLayerStandalone = await embedSmartObjectPlacedLayer(
+              resolvedSo.rawUrl,
+              layer.name,
+              left,
+              top,
+              lw,
+              lh,
+              resolvedSo.naturalWidth || lw,
+              resolvedSo.naturalHeight || lh,
+              sheet.spec.dpi,
+              linkedFiles,
+              layer.smartObjectData,
+              {
+                flipX: layer.flipX,
+                flipY: layer.flipY,
+                rotation: layer.rotation,
+                ...(layer.perspectiveCorners ? { perspectiveCorners: layer.perspectiveCorners } : {}),
+              }
+            );
+          }
+        }
         const fx = buildPsdEffectsFromLayer(layer, origAvg);
         createdNodes.push({
           name: layer.name,
@@ -2782,6 +3320,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
           hidden: !layer.visible,
           blendMode: toPsdBlendMode(layer.blendMode),
           clipping: layer.isClippingMask,
+          ...(placedLayerStandalone ? { placedLayer: placedLayerStandalone } : {}),
           ...(fx ? { effects: fx } : {}),
           ...(layer.hasLayerMask
             ? {
@@ -2792,8 +3331,8 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
                   bottom: top + lh,
                   defaultColor: layer.layerMaskInverted ? 0 : 255,
                   positionRelativeToLayer: false,
-                  disabled: false,
-                  canvas: buildLayerMaskCanvas(layer, lw, lh, origScaleX, origScaleY),
+                  disabled: layer.layerMaskEnabled === false,
+                  canvas: await buildLayerMaskCanvas(layer, lw, lh, origScaleX, origScaleY),
                 },
               }
             : {}),
@@ -2814,6 +3353,21 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
     scaledComp.height = outH;
     scaledComp.getContext('2d')!.drawImage(compositeCanvas, 0, 0, outW, outH);
 
+    // Generate crisp aspect-ratio-preserved JPEG thumbnail (max 256×256 px) for Windows Explorer / Bridge / Photoshop
+    const thumbMax = 256;
+    const thumbScale = Math.min(1, thumbMax / Math.max(outW, outH, 1));
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = Math.max(1, Math.round(outW * thumbScale));
+    thumbCanvas.height = Math.max(1, Math.round(outH * thumbScale));
+    const tCtx = thumbCanvas.getContext('2d');
+    if (tCtx) {
+      tCtx.fillStyle = '#ffffff';
+      tCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.imageSmoothingQuality = 'high';
+      tCtx.drawImage(scaledComp, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    }
+
     const outPsd: Psd = {
       ...origPsd,
       canvas: scaledComp,
@@ -2829,6 +3383,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
           verticalResolutionUnit: 'PPI',
           heightUnit: 'Inches',
         },
+        thumbnail: thumbCanvas,
         ...(sheet.guides.length > 0
           ? {
               gridAndGuidesInformation: {
@@ -2846,7 +3401,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
       },
     };
 
-    return writePsd(outPsd, { generateThumbnail: true });
+    return writePsd(outPsd, { generateThumbnail: false, invalidateTextLayers: false });
   }
 
   // STANDARD PATH: Blank / user-created PSD
@@ -2923,12 +3478,20 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
         boxCanvas.height = lh;
         const ctx = boxCanvas.getContext('2d')!;
         const mImg = await loadImage(rasterMaskSrc);
+        ctx.save();
+        if (layer.flipX || layer.flipY || (layer.rotation && Math.abs(layer.rotation) > 0.01)) {
+          ctx.translate(lw / 2, lh / 2);
+          if (layer.rotation) ctx.rotate((layer.rotation * Math.PI) / 180);
+          ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+          ctx.translate(-lw / 2, -lh / 2);
+        }
         if (mImg) ctx.drawImage(mImg, 0, 0, lw, lh);
         else {
           traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
           ctx.fillStyle = layer.shapeFillColor || layer.boxFillColor || '#26262d';
           ctx.fill();
         }
+        ctx.restore();
         psdChildren.push({
           name: layer.name,
           left,
@@ -2949,8 +3512,8 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
                   bottom: top + lh,
                   defaultColor: layer.layerMaskInverted ? 0 : 255,
                   positionRelativeToLayer: false,
-                  disabled: false,
-                  canvas: buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
+                  disabled: layer.layerMaskEnabled === false,
+                  canvas: await buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
                 },
               }
             : {}),
@@ -2989,8 +3552,8 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
                   bottom: top + lh,
                   defaultColor: layer.layerMaskInverted ? 0 : 255,
                   positionRelativeToLayer: false,
-                  disabled: false,
-                  canvas: buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
+                  disabled: layer.layerMaskEnabled === false,
+                  canvas: await buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
                 },
               }
             : {}),
@@ -3111,16 +3674,18 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
             if (baked) drawSrc = baked;
           }
           const crop = layer.imageCrop;
-          const r = computeFittedImageRect(
-            img.naturalWidth || lw,
-            img.naturalHeight || lh,
-            lw,
-            lh,
-            crop?.fitMode || 'contain',
-            crop?.scale ?? 1,
-            crop?.panX ?? 0,
-            crop?.panY ?? 0
-          );
+          const r = crop
+            ? computeFittedImageRect(
+                img.naturalWidth || lw,
+                img.naturalHeight || lh,
+                lw,
+                lh,
+                crop.fitMode || 'cover',
+                crop.scale ?? 1,
+                crop.panX ?? 0,
+                crop.panY ?? 0
+              )
+            : { offsetX: 0, offsetY: 0, drawW: lw, drawH: lh };
           iCtx.save();
           iCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
           iCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
@@ -3140,6 +3705,40 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
           iCtx.restore();
         }
       }
+      let standalonePlaced: Layer['placedLayer'] | undefined;
+      if (
+        layer.isSmartObject &&
+        layer.imageSrc &&
+        (!isPFixModified(layer.pfix) ||
+          (layer.smartObjectData && layer.smartObjectData.layers.length > 0))
+      ) {
+        const resolvedSo = await resolveFullResDrawSource(
+          layer.imageSrc,
+          layer.smartObjectKey,
+          layer.nativeSrc
+        );
+        if (resolvedSo.rawUrl) {
+          standalonePlaced = await embedSmartObjectPlacedLayer(
+            resolvedSo.rawUrl,
+            layer.name,
+            left,
+            top,
+            lw,
+            lh,
+            resolvedSo.naturalWidth || lw,
+            resolvedSo.naturalHeight || lh,
+            sheet.spec.dpi,
+            linkedFiles,
+            layer.smartObjectData,
+            {
+              flipX: layer.flipX,
+              flipY: layer.flipY,
+              rotation: layer.rotation,
+              ...(layer.perspectiveCorners ? { perspectiveCorners: layer.perspectiveCorners } : {}),
+            }
+          );
+        }
+      }
       const fx = buildPsdEffectsFromLayer(layer, avgScale);
       psdChildren.push({
         name: layer.name,
@@ -3151,6 +3750,7 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
         hidden: !layer.visible,
         blendMode: toPsdBlendMode(layer.blendMode),
         clipping: layer.isClippingMask,
+        ...(standalonePlaced ? { placedLayer: standalonePlaced } : {}),
         ...(fx ? { effects: fx } : {}),
         ...(layer.hasLayerMask
           ? {
@@ -3161,8 +3761,8 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
                 bottom: top + lh,
                 defaultColor: layer.layerMaskInverted ? 0 : 255,
                 positionRelativeToLayer: false,
-                disabled: false,
-                canvas: buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
+                disabled: layer.layerMaskEnabled === false,
+                canvas: await buildLayerMaskCanvas(layer, lw, lh, scaleX, scaleY),
               },
             }
           : {}),
@@ -3199,6 +3799,21 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
     })),
   ];
 
+  // Generate crisp aspect-ratio-preserved JPEG thumbnail (max 256×256 px) for Windows Explorer / Bridge / Photoshop
+  const thumbMax = 256;
+  const thumbScale = Math.min(1, thumbMax / Math.max(w, h, 1));
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = Math.max(1, Math.round(w * thumbScale));
+  thumbCanvas.height = Math.max(1, Math.round(h * thumbScale));
+  const tCtx = thumbCanvas.getContext('2d');
+  if (tCtx) {
+    tCtx.fillStyle = '#ffffff';
+    tCtx.fillRect(0, 0, thumbCanvas.width, thumbCanvas.height);
+    tCtx.imageSmoothingEnabled = true;
+    tCtx.imageSmoothingQuality = 'high';
+    tCtx.drawImage(compositeCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+  }
+
   const psd: Psd = {
     width: w,
     height: h,
@@ -3218,12 +3833,13 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
       gridAndGuidesInformation: {
         guides: exportGuides,
       },
+      thumbnail: thumbCanvas,
     },
     ...(linkedFiles.length > 0 ? { linkedFiles } : {}),
     children: finalPsdChildren,
   };
 
-  return writePsd(psd, { generateThumbnail: true });
+  return writePsd(psd, { generateThumbnail: false, invalidateTextLayers: false });
 }
 
 export async function exportSheetToPsd(sheet: AlbumSheet, customBaseName?: string): Promise<void> {
@@ -3296,83 +3912,134 @@ export async function renderSheetToDataUrl(
       continue;
     }
 
-    ctx.save();
-    ctx.globalAlpha = layer.opacity / 100;
-    ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
-    const hsFilter = hueSatToCssFilter(layer.hueSat);
-    if (hsFilter) ctx.filter = hsFilter;
-    ctx.translate(left + lw / 2, top + lh / 2);
-    ctx.rotate((layer.rotation * Math.PI) / 180);
+    // Render layer onto isolated offscreen canvas so non-destructive Layer Masks composite identically!
+    const tmpLayer = document.createElement('canvas');
+    tmpLayer.width = Math.max(2, Math.round(lw));
+    tmpLayer.height = Math.max(2, Math.round(lh));
+    const lCtx = tmpLayer.getContext('2d')!;
+    lCtx.imageSmoothingEnabled = true;
+    lCtx.imageSmoothingQuality = 'high';
+    let drew = false;
 
     if (layer.type === 'text' && layer.textContent) {
       const tc = renderTextCanvas(layer, scaleX, scaleY);
-      ctx.drawImage(tc, -lw / 2, -lh / 2, lw, lh);
+      lCtx.drawImage(tc, 0, 0, tmpLayer.width, tmpLayer.height);
+      drew = true;
     } else if (layer.type === 'clip_box') {
-      ctx.translate(-lw / 2, -lh / 2);
       if (layer.clippedPhoto) {
         const cp = layer.clippedPhoto;
-        const img = await loadImage(cp.pfixOriginalSrc || cp.src);
-        if (img) {
-          let drawSrc: HTMLImageElement | HTMLCanvasElement = img;
-          if (isPFixModified(cp.pfix) && cp.pfix) {
-            const baked = await renderPFixToCanvas(img, cp.pfix, 0);
+        const resolved = await resolveFullResDrawSource(
+          cp.pfixOriginalSrc || cp.src,
+          cp.smartObjectKey,
+          cp.nativeSrc
+        );
+        if (resolved.source) {
+          let drawSrc: HTMLImageElement | HTMLCanvasElement | ImageBitmap = resolved.source;
+          if (isPFixModified(cp.pfix) && cp.pfix && resolved.source instanceof HTMLImageElement) {
+            const baked = await renderPFixToCanvas(resolved.source, cp.pfix, 0);
             if (baked) drawSrc = baked;
           }
           const f = computeFittedImageRect(
-            img.naturalWidth || cp.naturalWidth,
-            img.naturalHeight || cp.naturalHeight,
-            lw,
-            lh,
+            resolved.naturalWidth || cp.naturalWidth,
+            resolved.naturalHeight || cp.naturalHeight,
+            tmpLayer.width,
+            tmpLayer.height,
             cp.fitMode,
             cp.scale,
             cp.panX,
             cp.panY
           );
-          traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-          ctx.clip();
-          ctx.translate(f.offsetX + f.drawW / 2, f.offsetY + f.drawH / 2);
-          ctx.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
-          ctx.drawImage(drawSrc, -f.drawW / 2, -f.drawH / 2, f.drawW, f.drawH);
+          lCtx.save();
+          if (!layer.maskUrl) {
+            traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+            lCtx.clip();
+          }
+          lCtx.translate(f.offsetX + f.drawW / 2, f.offsetY + f.drawH / 2);
+          lCtx.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
+          lCtx.drawImage(drawSrc, -f.drawW / 2, -f.drawH / 2, f.drawW, f.drawH);
+          lCtx.restore();
+          if (layer.maskUrl) {
+            const mImg = await loadImage(layer.maskUrl);
+            if (mImg) {
+              lCtx.save();
+              lCtx.globalCompositeOperation = 'destination-in';
+              lCtx.drawImage(mImg, 0, 0, tmpLayer.width, tmpLayer.height);
+              lCtx.restore();
+            }
+          }
+          drew = true;
         }
       } else if (layer.shapeFillColor || layer.boxFillColor) {
-        traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-        ctx.fillStyle = layer.shapeFillColor || layer.boxFillColor || '#26262d';
-        ctx.fill();
+        traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+        lCtx.fillStyle = layer.shapeFillColor || layer.boxFillColor || '#26262d';
+        lCtx.fill();
+        drew = true;
       }
     } else if (layer.type === 'image') {
       if (layer.imageSrc) {
-        const img = await loadImage(layer.pfixOriginalSrc || layer.imageSrc);
-        if (img) {
-          let drawSrc: HTMLImageElement | HTMLCanvasElement = img;
-          if (isPFixModified(layer.pfix) && layer.pfix) {
-            const baked = await renderPFixToCanvas(img, layer.pfix, 0);
+        const resolved = await resolveFullResDrawSource(
+          layer.pfixOriginalSrc || layer.imageSrc,
+          layer.smartObjectKey,
+          layer.nativeSrc
+        );
+        if (resolved.source) {
+          let drawSrc: HTMLImageElement | HTMLCanvasElement | ImageBitmap = resolved.source;
+          if (isPFixModified(layer.pfix) && layer.pfix && resolved.source instanceof HTMLImageElement) {
+            const baked = await renderPFixToCanvas(resolved.source, layer.pfix, 0);
             if (baked) drawSrc = baked;
           }
           const crop = layer.imageCrop;
           const r = computeFittedImageRect(
-            img.naturalWidth || lw,
-            img.naturalHeight || lh,
-            lw,
-            lh,
+            resolved.naturalWidth || tmpLayer.width,
+            resolved.naturalHeight || tmpLayer.height,
+            tmpLayer.width,
+            tmpLayer.height,
             crop?.fitMode || 'contain',
             crop?.scale ?? 1,
             crop?.panX ?? 0,
             crop?.panY ?? 0
           );
-          ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
-          ctx.drawImage(drawSrc, -lw / 2 + r.offsetX, -lh / 2 + r.offsetY, r.drawW, r.drawH);
+          lCtx.save();
+          lCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
+          lCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+          lCtx.drawImage(drawSrc, -r.drawW / 2, -r.drawH / 2, r.drawW, r.drawH);
+          lCtx.restore();
+          if (layer.maskUrl) {
+            const mImg = await loadImage(layer.maskUrl);
+            if (mImg) {
+              lCtx.save();
+              lCtx.globalCompositeOperation = 'destination-in';
+              lCtx.drawImage(mImg, 0, 0, tmpLayer.width, tmpLayer.height);
+              lCtx.restore();
+            }
+          }
+          drew = true;
         }
       } else if (layer.isShapeLayer && layer.shapeFillColor) {
-        ctx.translate(-lw / 2, -lh / 2);
-        traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-        ctx.fillStyle = layer.shapeFillColor;
-        ctx.fill();
+        traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+        lCtx.fillStyle = layer.shapeFillColor;
+        lCtx.fill();
+        drew = true;
       }
     }
-    ctx.restore();
+
+    if (drew) {
+      await applyLayerMaskToCanvas(lCtx, tmpLayer.width, tmpLayer.height, layer, scaleX, scaleY);
+      ctx.save();
+      ctx.globalAlpha = layer.opacity / 100;
+      ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
+      const hsFilter = hueSatToCssFilter(layer.hueSat);
+      if (hsFilter) ctx.filter = hsFilter;
+      ctx.translate(left + lw / 2, top + lh / 2);
+      ctx.rotate((layer.rotation * Math.PI) / 180);
+      ctx.drawImage(tmpLayer, -lw / 2, -lh / 2, lw, lh);
+      ctx.restore();
+    }
+    tmpLayer.width = 0;
+    tmpLayer.height = 0;
   }
 
-  const out = hasVisibleBg ? canvas.toDataURL('image/jpeg', 0.92) : canvas.toDataURL('image/png');
+  const out = hasVisibleBg ? canvas.toDataURL('image/png') : canvas.toDataURL('image/png');
   canvas.width = 0;
   canvas.height = 0;
   return out;
@@ -3433,30 +4100,28 @@ export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
       continue;
     }
 
-    ctx.save();
-    ctx.globalAlpha = layer.opacity / 100;
-    ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
-    const hsFilterJpg = hueSatToCssFilter(layer.hueSat);
-    if (hsFilterJpg) ctx.filter = hsFilterJpg;
-    ctx.translate(left + lw / 2, top + lh / 2);
-    ctx.rotate((layer.rotation * Math.PI) / 180);
-
-    if (layer.shadow.enabled) {
-      ctx.shadowColor = layer.shadow.color;
-      ctx.shadowBlur = layer.shadow.blur * avgScale;
-      ctx.shadowOffsetX = layer.shadow.offsetX * avgScale;
-      ctx.shadowOffsetY = layer.shadow.offsetY * avgScale;
-    }
+    // Composite layer onto isolated full-res offscreen canvas so non-destructive Layer Masks
+    // (e.g. AUTO REMOVE BG @imgly mask + brush strokes) apply identically to the main workspace!
+    const tmpLayer = document.createElement('canvas');
+    tmpLayer.width = Math.max(2, Math.round(lw));
+    tmpLayer.height = Math.max(2, Math.round(lh));
+    const lCtx = tmpLayer.getContext('2d')!;
+    lCtx.imageSmoothingEnabled = true;
+    lCtx.imageSmoothingQuality = 'high';
+    let drew = false;
 
     if (layer.type === 'clip_box') {
-      ctx.translate(-lw / 2, -lh / 2);
       if (layer.clippedPhoto) {
         const cp = layer.clippedPhoto;
-        const img = await loadImage(cp.pfixOriginalSrc || cp.src);
-        if (img) {
-          let drawSrc: HTMLImageElement | HTMLCanvasElement = img;
-          if (isPFixModified(cp.pfix) && cp.pfix) {
-            const baked = await renderPFixToCanvas(img, cp.pfix, 0);
+        const resolved = await resolveFullResDrawSource(
+          cp.pfixOriginalSrc || cp.src,
+          cp.smartObjectKey,
+          cp.nativeSrc
+        );
+        if (resolved.source) {
+          let drawSrc: HTMLImageElement | HTMLCanvasElement | ImageBitmap = resolved.source;
+          if (isPFixModified(cp.pfix) && cp.pfix && resolved.source instanceof HTMLImageElement) {
+            const baked = await renderPFixToCanvas(resolved.source, cp.pfix, 0);
             if (baked) drawSrc = baked;
           }
           const fitted = cp.lockedRect
@@ -3467,110 +4132,136 @@ export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
                 offsetY: cp.lockedRect.y * scaleY - top,
               }
             : computeFittedImageRect(
-                img.naturalWidth || cp.naturalWidth,
-                img.naturalHeight || cp.naturalHeight,
-                lw,
-                lh,
+                resolved.naturalWidth || cp.naturalWidth,
+                resolved.naturalHeight || cp.naturalHeight,
+                tmpLayer.width,
+                tmpLayer.height,
                 cp.fitMode,
                 cp.scale,
                 cp.panX,
                 cp.panY
               );
+          lCtx.save();
+          if (!layer.maskUrl) {
+            traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+            lCtx.clip();
+          }
+          lCtx.translate(fitted.offsetX + fitted.drawW / 2, fitted.offsetY + fitted.drawH / 2);
+          lCtx.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
+          lCtx.drawImage(drawSrc, -fitted.drawW / 2, -fitted.drawH / 2, fitted.drawW, fitted.drawH);
+          lCtx.restore();
           if (layer.maskUrl) {
-            const tmp = document.createElement('canvas');
-            tmp.width = Math.max(2, Math.round(lw));
-            tmp.height = Math.max(2, Math.round(lh));
-            const tc = tmp.getContext('2d')!;
-            tc.translate(fitted.offsetX + fitted.drawW / 2, fitted.offsetY + fitted.drawH / 2);
-            tc.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
-            tc.drawImage(drawSrc, -fitted.drawW / 2, -fitted.drawH / 2, fitted.drawW, fitted.drawH);
             const mImg = await loadImage(layer.maskUrl);
             if (mImg) {
-              tc.setTransform(1, 0, 0, 1, 0, 0);
-              tc.globalCompositeOperation = 'destination-in';
-              tc.drawImage(mImg, 0, 0, tmp.width, tmp.height);
+              lCtx.save();
+              lCtx.globalCompositeOperation = 'destination-in';
+              lCtx.drawImage(mImg, 0, 0, tmpLayer.width, tmpLayer.height);
+              lCtx.restore();
             }
-            ctx.drawImage(tmp, 0, 0, lw, lh);
-            tmp.width = 0;
-            tmp.height = 0;
-          } else {
-            ctx.save();
-            ctx.shadowColor = 'transparent';
-            traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-            ctx.clip();
-            ctx.translate(fitted.offsetX + fitted.drawW / 2, fitted.offsetY + fitted.drawH / 2);
-            ctx.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
-            ctx.drawImage(drawSrc, -fitted.drawW / 2, -fitted.drawH / 2, fitted.drawW, fitted.drawH);
-            ctx.restore();
           }
+          drew = true;
         }
       } else if (layer.maskUrl) {
         const mImg = await loadImage(layer.maskUrl);
-        if (mImg) ctx.drawImage(mImg, 0, 0, lw, lh);
+        if (mImg) {
+          lCtx.drawImage(mImg, 0, 0, tmpLayer.width, tmpLayer.height);
+          drew = true;
+        }
       } else if (layer.originalShapeSrc) {
         const sImg = await loadImage(layer.originalShapeSrc);
-        if (sImg) ctx.drawImage(sImg, 0, 0, lw, lh);
+        if (sImg) {
+          lCtx.drawImage(sImg, 0, 0, tmpLayer.width, tmpLayer.height);
+          drew = true;
+        }
       } else {
-        traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-        ctx.fillStyle = layer.boxFillColor || '#24242a';
-        ctx.fill();
+        traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+        lCtx.fillStyle = layer.boxFillColor || '#24242a';
+        lCtx.fill();
+        drew = true;
       }
+    } else if (layer.type === 'text') {
+      const txtCanvas = renderTextCanvas(layer, scaleX, scaleY);
+      lCtx.drawImage(txtCanvas, 0, 0, tmpLayer.width, tmpLayer.height);
+      drew = true;
+    } else if (layer.type === 'image' && layer.imageSrc) {
+      const resolved = await resolveFullResDrawSource(
+        layer.pfixOriginalSrc || layer.imageSrc,
+        layer.smartObjectKey,
+        layer.nativeSrc
+      );
+      if (resolved.source) {
+        let drawSrc: HTMLImageElement | HTMLCanvasElement | ImageBitmap = resolved.source;
+        if (isPFixModified(layer.pfix) && layer.pfix && resolved.source instanceof HTMLImageElement) {
+          const baked = await renderPFixToCanvas(resolved.source, layer.pfix, 0);
+          if (baked) drawSrc = baked;
+        }
+        const crop = layer.imageCrop;
+        const r = computeFittedImageRect(
+          resolved.naturalWidth || tmpLayer.width,
+          resolved.naturalHeight || tmpLayer.height,
+          tmpLayer.width,
+          tmpLayer.height,
+          crop?.fitMode || 'contain',
+          crop?.scale ?? 1,
+          crop?.panX ?? 0,
+          crop?.panY ?? 0
+        );
+        lCtx.save();
+        if (!layer.maskUrl && (radius > 0 || layer.maskShape !== 'none')) {
+          traceMaskPath(lCtx, tmpLayer.width, tmpLayer.height, layer.maskShape, radius);
+          lCtx.clip();
+        }
+        lCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
+        lCtx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+        lCtx.drawImage(drawSrc, -r.drawW / 2, -r.drawH / 2, r.drawW, r.drawH);
+        lCtx.restore();
+        if (layer.maskUrl) {
+          const mImg = await loadImage(layer.maskUrl);
+          if (mImg) {
+            lCtx.save();
+            lCtx.globalCompositeOperation = 'destination-in';
+            lCtx.drawImage(mImg, 0, 0, tmpLayer.width, tmpLayer.height);
+            lCtx.restore();
+          }
+        }
+        drew = true;
+      }
+    }
 
-      if (layer.stroke.enabled) {
+    if (drew) {
+      await applyLayerMaskToCanvas(lCtx, tmpLayer.width, tmpLayer.height, layer, scaleX, scaleY);
+      ctx.save();
+      ctx.globalAlpha = layer.opacity / 100;
+      ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
+      const hsFilterJpg = hueSatToCssFilter(layer.hueSat);
+      if (hsFilterJpg) ctx.filter = hsFilterJpg;
+      ctx.translate(left + lw / 2, top + lh / 2);
+      ctx.rotate((layer.rotation * Math.PI) / 180);
+
+      if (layer.shadow.enabled) {
+        ctx.shadowColor = layer.shadow.color;
+        ctx.shadowBlur = layer.shadow.blur * avgScale;
+        ctx.shadowOffsetX = layer.shadow.offsetX * avgScale;
+        ctx.shadowOffsetY = layer.shadow.offsetY * avgScale;
+      }
+      ctx.drawImage(tmpLayer, -lw / 2, -lh / 2, lw, lh);
+      ctx.filter = 'none';
+
+      if (layer.type === 'clip_box' && layer.stroke.enabled) {
         ctx.save();
-        ctx.filter = 'none';
         ctx.shadowColor = 'transparent';
+        ctx.translate(-lw / 2, -lh / 2);
         traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
         ctx.lineWidth = layer.stroke.width * avgScale;
         ctx.strokeStyle = layer.stroke.color;
         ctx.stroke();
         ctx.restore();
       }
-    } else if (layer.type === 'text') {
-      const txtCanvas = renderTextCanvas(layer, scaleX, scaleY);
-      ctx.drawImage(txtCanvas, -lw / 2, -lh / 2);
-    } else if (layer.type === 'image' && layer.imageSrc) {
-      const img = await loadImage(layer.pfixOriginalSrc || layer.imageSrc);
-      if (img) {
-        let drawSrc: HTMLImageElement | HTMLCanvasElement = img;
-        if (isPFixModified(layer.pfix) && layer.pfix) {
-          const baked = await renderPFixToCanvas(img, layer.pfix, 0);
-          if (baked) drawSrc = baked;
-        }
-        ctx.translate(-lw / 2, -lh / 2);
-        const r = computeFittedImageRect(
-          img.naturalWidth || lw,
-          img.naturalHeight || lh,
-          lw,
-          lh,
-          'contain'
-        );
-        if (layer.maskUrl) {
-          const tmp = document.createElement('canvas');
-          tmp.width = Math.max(2, Math.round(lw));
-          tmp.height = Math.max(2, Math.round(lh));
-          const tc = tmp.getContext('2d')!;
-          tc.drawImage(drawSrc, r.offsetX, r.offsetY, r.drawW, r.drawH);
-          const mImg = await loadImage(layer.maskUrl);
-          if (mImg) {
-            tc.globalCompositeOperation = 'destination-in';
-            tc.drawImage(mImg, 0, 0, tmp.width, tmp.height);
-          }
-          ctx.drawImage(tmp, 0, 0, lw, lh);
-          tmp.width = 0;
-          tmp.height = 0;
-        } else {
-          if (radius > 0 || layer.maskShape !== 'none') {
-            traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-            ctx.clip();
-          }
-          ctx.drawImage(drawSrc, r.offsetX, r.offsetY, r.drawW, r.drawH);
-        }
-      }
+      ctx.restore();
     }
 
-    ctx.filter = 'none';
-    ctx.restore();
+    tmpLayer.width = 0;
+    tmpLayer.height = 0;
   }
 
   await new Promise<void>((resolve) => {

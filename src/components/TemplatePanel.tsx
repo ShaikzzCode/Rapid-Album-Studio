@@ -127,12 +127,23 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
 }) => {
   const [panelTab, setPanelTab] = useState<'templates' | 'layouts'>('templates');
   const [filterMode, setFilterMode] = useState<'match' | 'all'>('match');
+  const [autoDetectLayouts, setAutoDetectLayouts] = useState<boolean>(true);
   const [isDragOver, setIsDragOver] = useState(false);
   const totalSelected = selectedPortraitCount + selectedLandscapeCount;
 
   // Deduplicate PSD templates & layouts strictly so repeated filenames NEVER appear twice!
   const uniqueTemplates = useMemo(() => dedupeByName(templates), [templates]);
   const uniqueLayouts = useMemo(() => dedupeByName(layouts), [layouts]);
+
+  // Auto-detect matching half-sheet layouts when checkbox is enabled and photos are selected
+  const displayedLayouts = useMemo(() => {
+    if (!autoDetectLayouts || totalSelected === 0) return uniqueLayouts;
+    return uniqueLayouts.filter(
+      (l) =>
+        l.portraitCount === selectedPortraitCount &&
+        l.landscapeCount === selectedLandscapeCount
+    );
+  }, [uniqueLayouts, autoDetectLayouts, totalSelected, selectedPortraitCount, selectedLandscapeCount]);
 
   // STRICT matching: ONLY show PSDs where Portrait count AND Landscape count both match EXACTLY!
   const { displayed, exactCount } = useMemo(() => {
@@ -231,7 +242,7 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
           </button>
           <button
             onClick={() => setPanelTab('layouts')}
-            title="Single-side reusable PSD layouts placed on left, right, or center"
+            title="Single-side reusable PSD layouts placed on left or right half"
             className={`h-full px-2.5 flex items-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
               panelTab === 'layouts'
                 ? 'border-[#E5A93C] text-white'
@@ -320,26 +331,39 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
               {layoutsFolderName || `${uniqueLayouts.length} layouts`}
             </span>
           </div>
-          <div className="flex items-center gap-3 text-[10px] text-zinc-200">
-            {(
-              [
-                ['left', 'Left Half'],
-                ['right', 'Right Half'],
-                ['center', 'Center'],
-              ] as Array<[LayoutPlacement, string]>
-            ).map(([val, lbl]) => (
-              <label key={val} className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
-                <input
-                  type="radio"
-                  name="layoutPlacement"
-                  value={val}
-                  checked={layoutPlacement === val}
-                  onChange={() => onChangeLayoutPlacement(val)}
-                  className="accent-[#E5A93C] w-3 h-3"
-                />
-                <span>{lbl}</span>
-              </label>
-            ))}
+          <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-200">
+            <div className="flex items-center gap-3">
+              {(
+                [
+                  ['left', 'Left Half'],
+                  ['right', 'Right Half'],
+                ] as Array<[LayoutPlacement, string]>
+              ).map(([val, lbl]) => (
+                <label key={val} className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap">
+                  <input
+                    type="radio"
+                    name="layoutPlacement"
+                    value={val}
+                    checked={(layoutPlacement === 'center' ? 'left' : layoutPlacement) === val}
+                    onChange={() => onChangeLayoutPlacement(val)}
+                    className="accent-[#E5A93C] w-3 h-3"
+                  />
+                  <span>{lbl}</span>
+                </label>
+              ))}
+            </div>
+            <label
+              className="flex items-center gap-1 cursor-pointer select-none whitespace-nowrap text-[#E5A93C]"
+              title="Automatically show only layouts matching the selected Portrait & Landscape photo counts"
+            >
+              <input
+                type="checkbox"
+                checked={autoDetectLayouts}
+                onChange={(e) => setAutoDetectLayouts(e.target.checked)}
+                className="accent-[#E5A93C] w-3 h-3 rounded-sm"
+              />
+              <span>Auto Detect</span>
+            </label>
           </div>
         </div>
       )}
@@ -411,13 +435,25 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
               Load Layouts Folder
             </button>
           </div>
+        ) : displayedLayouts.length === 0 ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-4 py-6">
+            <p className="text-xs text-zinc-300 font-medium">
+              No layout matches {selectedPortraitCount}P · {selectedLandscapeCount}L
+            </p>
+            <button
+              onClick={() => setAutoDetectLayouts(false)}
+              className="mt-3 px-3 py-1 text-[11px] font-medium bg-white/8 hover:bg-white/14 text-zinc-200 rounded"
+            >
+              Show All ({uniqueLayouts.length})
+            </button>
+          </div>
         ) : (
           <div className="grid grid-cols-2 gap-2">
-            {uniqueLayouts.map((layout) =>
+            {displayedLayouts.map((layout) =>
               renderThumbCard(
                 layout,
                 false,
-                'none',
+                autoDetectLayouts && totalSelected > 0 ? 'exact' : 'none',
                 () => onInsertLayout(layout),
                 'aspect-[3/2]'
               )

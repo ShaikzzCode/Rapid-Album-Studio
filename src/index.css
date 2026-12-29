@@ -176,32 +176,24 @@ html[data-theme-active='1'] .accent-\[\#E5A93C\] {
   accent-color: var(--t-accent) !important;
 }
 
-/* Smooth GPU marching-ants animation for Lasso (L) & Patch (J) selection */
+/* Authentic Photoshop 1px screen-space marching ants (4px white / 4px black) */
 @keyframes marching-ants {
   from {
     stroke-dashoffset: 0;
   }
   to {
-    stroke-dashoffset: -12;
-  }
-}
-@keyframes selection-highlight-pulse {
-  0%,
-  100% {
-    fill-opacity: 0.12;
-  }
-  50% {
-    fill-opacity: 0.22;
+    stroke-dashoffset: -8;
   }
 }
 .marching-ants-path {
-  stroke-dasharray: 6 6;
+  stroke-dasharray: 4 4;
   stroke-linecap: butt;
-  stroke-linejoin: round;
-  animation: marching-ants 0.45s linear infinite;
+  stroke-linejoin: miter;
+  shape-rendering: crispEdges;
+  animation: marching-ants 0.42s linear infinite;
 }
 .selection-highlight-fill {
-  animation: selection-highlight-pulse 1.6s ease-in-out infinite;
+  fill-opacity: 0;
 }
 
 /* Custom crisp Photoshop-style eyedropper cursor when holding Alt */

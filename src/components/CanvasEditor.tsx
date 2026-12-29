@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  Box,
   Check,
   FileImage,
   FlipHorizontal,
@@ -12,6 +14,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import {
+  ActiveSelectionMask,
   AlbumLayer,
   AlbumSheet,
   BlendMode,
@@ -22,15 +25,42 @@ import {
   PhotoItem,
   SelectionCombineOp,
   SelectionPoint,
+  ShapeToolOptions,
   StudioAsset,
   ToolMode,
   blendModeToCss,
 } from '../types/album';
 import { computeFittedImageRect, renderBrushStrokesToContext } from '../utils/psdEngine';
 import { onBrushTipLoaded } from '../utils/brushEngine';
-import { computePerspectiveMatrix3d, isPerspectiveIdentity } from '../utils/homography';
+import {
+  computePerspectiveMatrix3d,
+  defaultQuadCorners,
+  isPerspectiveIdentity,
+} from '../utils/homography';
+import {
+  TransformBox,
+  TransformSession,
+  createTransformSession,
+  getHandleCursorForDir,
+  getTransformHandlePoints,
+  hitTestTransformSession,
+  solveTransformDrag,
+  startTransformDrag,
+} from '../utils/freeTransformEngine';
 import { adjustmentToCssFilter } from './AdjustmentModal';
-import { buildEllipsePoints, buildRectPoints } from '../utils/selectionEngine';
+import {
+  buildEllipsePoints,
+  buildRectPoints,
+  combineSelection,
+  pointInSelectionMask,
+  selectionPointsToSvgD,
+} from '../utils/selectionEngine';
+import { buildUnifiedAlphaMaskDataUrl } from '../utils/maskEngine';
+import {
+  magicWandSelect,
+  quickSelectBrush,
+  selectObjectInRect,
+} from '../utils/smartSelectEngine';
 import type { PFixInteractiveTool } from './PFixPanel';
 
 export interface OpenDocTab {
@@ -90,6 +120,9 @@ interface CanvasEditorProps {
       y: number;
       width: number;
       height: number;
+      fontSize?: number;
+      textScaleX?: number;
+      textScaleY?: number;
       lockedRect?: { x: number; y: number; width: number; height: number };
     }>,
     commit: boolean
@@ -108,6 +141,9 @@ interface CanvasEditorProps {
   isSmartObjectDoc?: boolean;
   selectionPath?: SelectionPoint[] | null;
   onChangeSelectionPath?: (pts: SelectionPoint[] | null) => void;
+  activeSelectionMask?: ActiveSelectionMask | null;
+  onChangeSelectionMask?: (mask: ActiveSelectionMask | null) => void;
+  onLiveMaskThumb?: (layerId: string, dataUrl: string) => void;
   selectionFeather?: number;
   onChangeSelectionFeather?: (px: number) => void;
   onFillSelection?: () => void;
@@ -116,6 +152,11 @@ interface CanvasEditorProps {
     targetPoints: SelectionPoint[],
     srcOffsetX: number,
     srcOffsetY: number
+  ) => void;
+  onApplySpotHeal?: (
+    layerId: string,
+    strokePoints: Array<{ x: number; y: number }>,
+    radiusPx: number
   ) => void;
   guidesLocked?: boolean;
   snapEnabled?: boolean;
@@ -132,22 +173,34 @@ interface CanvasEditorProps {
   onEnterFreeTransform?: () => void;
   onChangeBrushSettings?: (patch: Partial<BrushSettings>) => void;
   onDeleteInsideSelection?: () => void;
+  activeEditTarget?: 'layer' | 'mask';
+  autoSelect?: boolean;
+  autoSelectTarget?: 'layer' | 'group';
+  wandOptions?: {
+    sampleSize: 1 | 3 | 5 | 11;
+    tolerance: number;
+    contiguous: boolean;
+    antiAlias: boolean;
+    sampleAllLayers?: boolean;
+    autoEnhance?: boolean;
+    objectFinder?: boolean;
+  };
+  onRubberBandSelect?: (ids: string[], mode: 'replace' | 'add' | 'subtract') => void;
+  onSelectClipPhoto?: (slotId: string) => void;
+  shapeOptions?: ShapeToolOptions;
+  onCreateShapeLayer?: (
+    rect: { x: number; y: number; width: number; height: number },
+    options: ShapeToolOptions
+  ) => void;
+  onEditSmartObjectContents?: (layerId: string) => void;
+  onRasterizeSmartObject?: (layerId: string) => void;
 }
 
 type HandleDir = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 interface InteractionState {
-  mode:
-    | 'move'
-    | 'resize'
-    | 'rotate'
-    | 'pan_inner'
-    | 'photo_move'
-    | 'photo_resize'
-    | 'group_move'
-    | 'group_resize';
+  mode: 'move' | 'pan_inner' | 'photo_move' | 'group_move';
   layerId: string;
-  handle?: HandleDir;
   startClientX: number;
   startClientY: number;
   origLayer: AlbumLayer;
@@ -164,90 +217,8 @@ interface InteractionState {
       lockedRect?: { x: number; y: number; width: number; height: number };
     }
   >;
-  centerScreenX?: number;
-  centerScreenY?: number;
-  startAngle?: number;
   hasDragged?: boolean;
   changed?: boolean;
-}
-
-function computePhotoshopResizeRect(
-  orig: { x: number; y: number; width: number; height: number },
-  handle: HandleDir,
-  dx: number,
-  dy: number,
-  minSize: number,
-  mods: { shift: boolean; alt: boolean; ctrl: boolean }
-): { x: number; y: number; width: number; height: number } {
-  const isCorner =
-    handle === 'nw' || handle === 'ne' || handle === 'sw' || handle === 'se';
-  // Real Photoshop CC default: dragging a corner locks aspect ratio proportionally; Shift unlocks free stretch!
-  const lockAspect = isCorner && !mods.shift && !mods.ctrl;
-  const fromCenter = mods.alt;
-  const aspect = orig.width / Math.max(1, orig.height);
-
-  if (fromCenter) {
-    const cx = orig.x + orig.width / 2;
-    const cy = orig.y + orig.height / 2;
-    let w = orig.width;
-    let h = orig.height;
-    if (handle.includes('e')) w = orig.width + dx * 2;
-    if (handle.includes('w')) w = orig.width - dx * 2;
-    if (handle.includes('s')) h = orig.height + dy * 2;
-    if (handle.includes('n')) h = orig.height - dy * 2;
-    if (lockAspect) {
-      const sx = w / Math.max(1, orig.width);
-      const sy = h / Math.max(1, orig.height);
-      const s = Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy;
-      w = Math.max(minSize, orig.width * s);
-      h = Math.max(minSize, orig.height * s);
-      if (w / h < aspect - 0.001) w = h * aspect;
-      else if (w / h > aspect + 0.001) h = w / aspect;
-    } else {
-      w = Math.max(minSize, w);
-      h = Math.max(minSize, h);
-    }
-    return { x: cx - w / 2, y: cy - h / 2, width: w, height: h };
-  }
-
-  let { x, y, width, height } = orig;
-  if (lockAspect) {
-    const candW = handle.includes('e')
-      ? orig.width + dx
-      : handle.includes('w')
-      ? orig.width - dx
-      : orig.width;
-    const candH = handle.includes('s')
-      ? orig.height + dy
-      : handle.includes('n')
-      ? orig.height - dy
-      : orig.height;
-    const sx = candW / Math.max(1, orig.width);
-    const sy = candH / Math.max(1, orig.height);
-    const s = Math.max(
-      Math.max(minSize / Math.max(1, orig.width), minSize / Math.max(1, orig.height)),
-      Math.abs(sx - 1) >= Math.abs(sy - 1) ? sx : sy
-    );
-    width = orig.width * s;
-    height = orig.height * s;
-    if (handle.includes('w')) x = orig.x + (orig.width - width);
-    if (handle.includes('n')) y = orig.y + (orig.height - height);
-    return { x, y, width, height };
-  }
-
-  if (handle.includes('e')) width = Math.max(minSize, orig.width + dx);
-  if (handle.includes('s')) height = Math.max(minSize, orig.height + dy);
-  if (handle.includes('w')) {
-    const nw = Math.max(minSize, orig.width - dx);
-    x = orig.x + (orig.width - nw);
-    width = nw;
-  }
-  if (handle.includes('n')) {
-    const nh = Math.max(minSize, orig.height - dy);
-    y = orig.y + (orig.height - nh);
-    height = nh;
-  }
-  return { x, y, width, height };
 }
 
 function pointInPolygon(x: number, y: number, pts: SelectionPoint[]): boolean {
@@ -600,8 +571,26 @@ const PhotoMaskedImg: React.FC<{
       }
     : undefined;
 
+  // Decouple clipped photo orientation from parent clip_box flip/rotation!
+  // Base stencil flips/rotates freely while the photo inside stays independent & upright.
+  const counterFlipX = layer.flipX ? -1 : 1;
+  const counterFlipY = layer.flipY ? -1 : 1;
+  const counterRot = layer.rotation ? -layer.rotation : 0;
+  const hasParentAffine = Boolean(layer.flipX || layer.flipY || Math.abs(counterRot) > 0.01);
+
   return (
-    <div className="absolute inset-0 pointer-events-none" style={photoMaskCss}>
+    <div
+      className="absolute inset-0 pointer-events-none"
+      style={{
+        ...photoMaskCss,
+        ...(hasParentAffine
+          ? {
+              transform: `scale(${counterFlipX}, ${counterFlipY}) rotate(${counterRot}deg)`,
+              transformOrigin: 'center center',
+            }
+          : undefined),
+      }}
+    >
       <img
         src={cp.pfixPreviewSrc || cp.src}
         alt={cp.photoName}
@@ -625,38 +614,83 @@ const MaskedLayerShell: React.FC<{
   layer: AlbumLayer;
   children: (maskCss: React.CSSProperties | undefined) => React.ReactNode;
 }> = React.memo(({ layer, children }) => {
-  const maskUrl = useMemo(() => {
-    if (!layer.hasLayerMask || layer.type === 'background') return null;
-    if (layer.layerMaskEnabled === false) return null;
-    if (layer.layerMaskSrc) return layer.layerMaskSrc;
-    return buildLayerMaskDataUrl(
+  const [unifiedUrl, setUnifiedUrl] = useState<string | null>(() => {
+    if (!layer.hasLayerMask || layer.type === 'background' || layer.layerMaskEnabled === false) {
+      return null;
+    }
+    if (!layer.layerMaskSrc && !layer.layerMaskInverted && !(layer.maskBrushStrokes?.length)) {
+      return null;
+    }
+    if (!layer.layerMaskSrc) {
+      return buildLayerMaskDataUrl(
+        layer.width,
+        layer.height,
+        Boolean(layer.layerMaskInverted),
+        layer.maskBrushStrokes || []
+      );
+    }
+    return null;
+  });
+
+  const strokesKey = layer.maskBrushStrokes?.length || 0;
+  useEffect(() => {
+    let cancelled = false;
+    if (!layer.hasLayerMask || layer.type === 'background' || layer.layerMaskEnabled === false) {
+      setUnifiedUrl(null);
+      return;
+    }
+    if (!layer.layerMaskSrc) {
+      const sync = buildLayerMaskDataUrl(
+        layer.width,
+        layer.height,
+        Boolean(layer.layerMaskInverted),
+        layer.maskBrushStrokes || []
+      );
+      setUnifiedUrl(sync);
+      return;
+    }
+    // Unified composite: ALWAYS merge layerMaskSrc (AI BG removal / loaded mask) + painted maskBrushStrokes!
+    void buildUnifiedAlphaMaskDataUrl(
       layer.width,
       layer.height,
       Boolean(layer.layerMaskInverted),
-      layer.maskBrushStrokes || []
-    );
+      layer.layerMaskSrc,
+      layer.maskBrushStrokes || [],
+      2048
+    ).then((url) => {
+      if (!cancelled) setUnifiedUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [
     layer.hasLayerMask,
     layer.layerMaskEnabled,
     layer.layerMaskSrc,
     layer.layerMaskInverted,
     layer.maskBrushStrokes,
+    strokesKey,
     layer.width,
     layer.height,
     layer.type,
   ]);
 
-  const maskCss: React.CSSProperties | undefined = maskUrl
-    ? {
-        WebkitMaskImage: `url(${maskUrl})`,
-        maskImage: `url(${maskUrl})`,
+  const isUnlinked = layer.layerMaskLinked === false;
+  const offX = isUnlinked ? layer.layerMaskOffsetX || 0 : 0;
+  const offY = isUnlinked ? layer.layerMaskOffsetY || 0 : 0;
+  const maskCss: React.CSSProperties | undefined = unifiedUrl
+    ? ({
+        WebkitMaskImage: `url(${unifiedUrl})`,
+        maskImage: `url(${unifiedUrl})`,
         WebkitMaskSize: '100% 100%',
         maskSize: '100% 100%',
         WebkitMaskRepeat: 'no-repeat',
         maskRepeat: 'no-repeat',
-        WebkitMaskMode: layer.layerMaskSrc ? 'luminance' : 'alpha',
-        maskMode: layer.layerMaskSrc ? 'luminance' : 'alpha',
-      } as React.CSSProperties
+        WebkitMaskPosition: `${offX}px ${offY}px`,
+        maskPosition: `${offX}px ${offY}px`,
+        WebkitMaskMode: 'alpha',
+        maskMode: 'alpha',
+      } as React.CSSProperties)
     : undefined;
 
   return <>{children(maskCss)}</>;
@@ -854,10 +888,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   isSmartObjectDoc = false,
   selectionPath = null,
   onChangeSelectionPath,
+  activeSelectionMask = null,
+  onChangeSelectionMask,
+  onLiveMaskThumb,
   selectionFeather = 0,
   onChangeSelectionFeather,
   onFillSelection,
   onApplyPatchTransfer,
+  onApplySpotHeal,
   guidesLocked = false,
   snapEnabled = true,
   previewBlendMode = null,
@@ -871,6 +909,16 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   onOpenStrokeDialog,
   onEnterFreeTransform,
   onChangeBrushSettings,
+  activeEditTarget = 'layer',
+  autoSelect = true,
+  autoSelectTarget = 'layer',
+  wandOptions = { sampleSize: 1, tolerance: 32, contiguous: true, antiAlias: true },
+  onRubberBandSelect,
+  onSelectClipPhoto,
+  shapeOptions,
+  onCreateShapeLayer,
+  onEditSmartObjectContents,
+  onRasterizeSmartObject,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -886,7 +934,25 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const activeStrokeRef = useRef<BrushStrokePath | null>(null);
+  const spotHealStrokeRef = useRef<Array<{ x: number; y: number }> | null>(null);
   const activeLassoRef = useRef<SelectionPoint[] | null>(null);
+  const activeLassoOpRef = useRef<SelectionCombineOp>('replace');
+  const shapeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const quickSelectStrokeRef = useRef<Array<{ x: number; y: number }> | null>(null);
+  const objectSelectStartRef = useRef<{ x: number; y: number; combineOp: SelectionCombineOp } | null>(null);
+  const rubberBandRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startLogX: number;
+    startLogY: number;
+    mode: 'replace' | 'add' | 'subtract';
+  } | null>(null);
+  const [rubberBandUi, setRubberBandUi] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const activePatchDragRef = useRef<{
     startX: number;
     startY: number;
@@ -913,7 +979,10 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   const [isDragOverSheet, setIsDragOverSheet] = useState(false);
   const [isSpaceHeld, setIsSpaceHeld] = useState(false);
   const [isAltHeld, setIsAltHeld] = useState(false);
+  const [isZHeld, setIsZHeld] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
+  const maskThumbTimerRef = useRef<number | null>(null);
+  const maskPreviewRafRef = useRef<number | null>(null);
   const [pickedSwatch, setPickedSwatch] = useState<{ hex: string; x: number; y: number } | null>(null);
   const pickedTimerRef = useRef<number | null>(null);
   const [draggingGuide, setDraggingGuide] = useState<{
@@ -931,6 +1000,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     open: false,
     value: '10',
   });
+  const [smartObjectGuardLayerId, setSmartObjectGuardLayerId] = useState<string | null>(null);
   const [rulerUnits, setRulerUnits] = useState<'in' | 'px'>('in');
   const [cursorLogical, setCursorLogical] = useState<{ x: number; y: number } | null>(null);
   const [transformHud, setTransformHud] = useState<{ x: number; y: number; text: string } | null>(
@@ -951,7 +1021,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     dx: number;
     dy: number;
   } | null>(null);
-  const marqueeStartRef = useRef<{ x: number; y: number; kind: 'rect' | 'ellipse' } | null>(null);
+  const marqueeStartRef = useRef<{
+    x: number;
+    y: number;
+    lastPtX: number;
+    lastPtY: number;
+    kind: 'rect' | 'ellipse';
+    combineOp: SelectionCombineOp;
+  } | null>(null);
   const polyLassoRef = useRef<SelectionPoint[]>([]);
   const lastBrushPtRef = useRef<{ x: number; y: number } | null>(null);
   const brushResizeDragRef = useRef<{
@@ -962,6 +1039,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   } | null>(null);
   const scrubbyZoomRef = useRef<{
     startX: number;
+    startY: number;
     origScale: number;
     anchorX: number;
     anchorY: number;
@@ -1021,18 +1099,56 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   }, [selectionMenu]);
 
   const interactionRef = useRef<InteractionState | null>(null);
+  const transformSessionRef = useRef<TransformSession | null>(null);
+  const [transformBoxUi, setTransformBoxUi] = useState<TransformBox | null>(null);
   const panRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const brushCursorRef = useRef<HTMLDivElement>(null);
   const pfixCursorRef = useRef<HTMLDivElement>(null);
   const rafMoveRef = useRef<number | null>(null);
+
+  // Strict FreeTransformEngine session lifecycle: active ONLY when tool === 'transform' (Ctrl+T)!
+  useEffect(() => {
+    if (tool !== 'transform') {
+      transformSessionRef.current = null;
+      setTransformBoxUi(null);
+      return;
+    }
+    const existing = transformSessionRef.current;
+    const sameTargets =
+      existing &&
+      existing.targetIds.length === selectedLayerIds.length &&
+      existing.targetIds.every((id) => selectedLayerIds.includes(id));
+    if (sameTargets && existing) {
+      // Keep active session synced with background tight-alpha trim on entry, without clobbering multi-layer/quad boxes mid-session
+      if (
+        !existing.activeDrag &&
+        !existing.isMulti &&
+        (!existing.curBox.corners ||
+          isPerspectiveIdentity(existing.curBox.w, existing.curBox.h, existing.curBox.corners))
+      ) {
+        const refreshed = createTransformSession(sheet.layers, selectedLayerIds);
+        if (refreshed) {
+          transformSessionRef.current = refreshed;
+          setTransformBoxUi({ ...refreshed.curBox });
+        }
+      }
+      return;
+    }
+    const session = createTransformSession(sheet.layers, selectedLayerIds);
+    transformSessionRef.current = session;
+    setTransformBoxUi(session ? { ...session.curBox } : null);
+  }, [tool, selectedLayerIds, sheet.layers]);
   const { workWidth, workHeight, widthInches, heightInches } = sheet.spec;
-  const isPaintTool = tool === 'brush' || tool === 'eraser';
+  const isPaintTool = tool === 'brush' || tool === 'eraser' || tool === 'spot_heal';
   const isSelectionTool =
     tool === 'lasso' ||
     tool === 'lasso_poly' ||
     tool === 'marquee_rect' ||
     tool === 'marquee_ellipse' ||
-    tool === 'patch';
+    tool === 'patch' ||
+    tool === 'object_select' ||
+    tool === 'quick_select' ||
+    tool === 'magic_wand';
   const isPFixBrush = pfixInteractiveTool !== 'none';
 
   const primarySelectedId = selectedLayerIds[selectedLayerIds.length - 1] || null;
@@ -1040,13 +1156,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   // Imperatively push GPU transform directly to DOM (0 React re-renders!)
   const applyViewTransform = useCallback(
     (x: number, y: number, scale: number) => {
-      const clampedScale = Math.max(0.1, Math.min(8, scale));
+      const clampedScale = Math.max(0.05, Math.min(32, scale));
       viewRef.current = { x, y, scale: clampedScale };
       const invScale = 1 / clampedScale;
 
       if (stageRef.current) {
         stageRef.current.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) scale(${clampedScale.toFixed(5)})`;
         stageRef.current.style.setProperty('--inv-scale', invScale.toFixed(4));
+        stageRef.current.style.imageRendering = clampedScale >= 2 ? 'pixelated' : 'auto';
       }
       if (rulerHInnerRef.current) {
         rulerHInnerRef.current.style.transform = `translate3d(${x.toFixed(1)}px, 0, 0)`;
@@ -1089,10 +1206,10 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     const vp = viewportRef.current;
     if (!vp) return 0.5;
     const rect = vp.getBoundingClientRect();
-    const availW = Math.max(160, rect.width - 68);
-    const availH = Math.max(120, rect.height - 72);
-    return Math.max(0.12, Math.min(availW / workWidth, availH / workHeight, 1.4));
-  }, [workWidth, workHeight]);
+    const availW = Math.max(80, rect.width - 80);
+    const availH = Math.max(80, rect.height - 80);
+    return Math.max(0.05, Math.min(availW / workWidth, availH / workHeight, isSmartObjectDoc ? 8 : 1.4));
+  }, [workWidth, workHeight, isSmartObjectDoc]);
 
   // Fit & center on viewport resize when in fit mode, or on document switch
   useEffect(() => {
@@ -1180,6 +1297,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         e.preventDefault();
         if (!e.repeat) setIsSpaceHeld(true);
       }
+      if (e.code === 'KeyZ' && !e.ctrlKey && !e.metaKey && !isEditable(e.target)) {
+        if (!e.repeat) setIsZHeld(true);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') {
@@ -1190,10 +1310,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         setIsPanning(false);
         panRef.current = null;
       }
+      if (e.code === 'KeyZ') {
+        setIsZHeld(false);
+      }
     };
     const onBlur = () => {
       setIsSpaceHeld(false);
       setIsAltHeld(false);
+      setIsZHeld(false);
       setIsPanning(false);
       panRef.current = null;
     };
@@ -1220,7 +1344,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     tool,
     isSpaceHeld,
     isAltHeld,
+    isZHeld,
     selectionPath,
+    activeSelectionMask,
     onUpdateLayer,
     onMoveLayersBatch,
     onCommitHistory,
@@ -1238,11 +1364,26 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     onPFixBgStroke,
     onPickColor,
     onChangeSelectionPath,
+    onChangeSelectionMask,
+    onLiveMaskThumb,
     onApplyPatchTransfer,
+    onApplySpotHeal,
+    brushSettings,
     applyViewTransform,
     guidesLocked,
     snapEnabled,
     onChangeBrushSettings,
+    activeEditTarget,
+    selectionCombineOp,
+    widthInches,
+    heightInches,
+    autoSelect,
+    autoSelectTarget,
+    wandOptions,
+    onRubberBandSelect,
+    onSelectClipPhoto,
+    shapeOptions,
+    onCreateShapeLayer,
   });
   refs.current = {
     sheet,
@@ -1256,7 +1397,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     tool,
     isSpaceHeld,
     isAltHeld,
+    isZHeld,
     selectionPath,
+    activeSelectionMask,
     onUpdateLayer,
     onMoveLayersBatch,
     onCommitHistory,
@@ -1274,11 +1417,26 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     onPFixBgStroke,
     onPickColor,
     onChangeSelectionPath,
+    onChangeSelectionMask,
+    onLiveMaskThumb,
     onApplyPatchTransfer,
+    onApplySpotHeal,
+    brushSettings,
     applyViewTransform,
     guidesLocked,
     snapEnabled,
     onChangeBrushSettings,
+    activeEditTarget,
+    selectionCombineOp,
+    widthInches,
+    heightInches,
+    autoSelect,
+    autoSelectTarget,
+    wandOptions,
+    onRubberBandSelect,
+    onSelectClipPhoto,
+    shapeOptions,
+    onCreateShapeLayer,
   };
 
   // Native non-passive wheel handler:
@@ -1519,6 +1677,36 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       if (!e) return;
       const cur = refs.current;
 
+      // HIGHEST PRIORITY: Dedicated Photoshop 2025 FreeTransformEngine (exclusive interception!)
+      const ftSession = transformSessionRef.current;
+      if (ftSession && ftSession.activeDrag) {
+        const pt = toLogical(e.clientX, e.clientY);
+        const solved = solveTransformDrag(
+          ftSession,
+          pt.x,
+          pt.y,
+          { shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey || e.metaKey },
+          12
+        );
+        if (solved) {
+          setTransformBoxUi({ ...solved.nextBox });
+          setTransformHud({
+            x: e.clientX + 16,
+            y: e.clientY + 16,
+            text: solved.hudText,
+          });
+          if (solved.layerUpdates.length === 1) {
+            const u = solved.layerUpdates[0];
+            cur.onUpdateLayer(u.id, u.patch, false);
+          } else if (solved.layerUpdates.length > 1) {
+            for (const u of solved.layerUpdates) {
+              cur.onUpdateLayer(u.id, u.patch, false);
+            }
+          }
+        }
+        return;
+      }
+
       if (brushResizeDragRef.current) {
         const br = brushResizeDragRef.current;
         const dx = e.clientX - br.startX;
@@ -1533,9 +1721,11 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       if (scrubbyZoomRef.current) {
         const sz = scrubbyZoomRef.current;
         const dx = e.clientX - sz.startX;
-        if (Math.abs(dx) > 3) sz.moved = true;
+        const dy = e.clientY - sz.startY;
+        const delta = dx + dy * 0.45;
+        if (Math.hypot(dx, dy) > 3) sz.moved = true;
         if (sz.moved) {
-          const factor = Math.pow(1.008, dx);
+          const factor = Math.pow(1.008, delta);
           const nextScale = Math.max(0.1, Math.min(16, sz.origScale * factor));
           const vp = viewportRef.current;
           if (vp) {
@@ -1561,9 +1751,82 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         return;
       }
 
+      if (shapeStartRef.current) {
+        const ss = shapeStartRef.current;
+        const pt = toLogical(e.clientX, e.clientY);
+        let dx = pt.x - ss.x;
+        let dy = pt.y - ss.y;
+        if (e.shiftKey) {
+          const s = Math.max(Math.abs(dx), Math.abs(dy));
+          dx = dx < 0 ? -s : s;
+          dy = dy < 0 ? -s : s;
+        }
+        const rx = Math.min(ss.x, ss.x + dx);
+        const ry = Math.min(ss.y, ss.y + dy);
+        const rw = Math.abs(dx);
+        const rh = Math.abs(dy);
+        const rectPts = buildRectPoints(rx, ry, rx + rw, ry + rh);
+        const liveD = selectionPointsToSvgPath(rectPts);
+        if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', liveD);
+        if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', liveD);
+        return;
+      }
+
+      if (rubberBandRef.current) {
+        const rb = rubberBandRef.current;
+        const left = Math.min(rb.startClientX, e.clientX);
+        const top = Math.min(rb.startClientY, e.clientY);
+        const width = Math.abs(e.clientX - rb.startClientX);
+        const height = Math.abs(e.clientY - rb.startClientY);
+        setRubberBandUi({ left, top, width, height });
+        return;
+      }
+
+      if (objectSelectStartRef.current) {
+        const os = objectSelectStartRef.current;
+        const pt = toLogical(e.clientX, e.clientY);
+        const rx = Math.min(os.x, pt.x);
+        const ry = Math.min(os.y, pt.y);
+        const rw = Math.abs(pt.x - os.x);
+        const rh = Math.abs(pt.y - os.y);
+        const rectPts = buildRectPoints(rx, ry, rx + rw, ry + rh);
+        activeLassoRef.current = rectPts;
+        const liveD = selectionPointsToSvgPath(rectPts);
+        if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', liveD);
+        if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', liveD);
+        return;
+      }
+
+      if (quickSelectStrokeRef.current) {
+        const pt = toLogical(e.clientX, e.clientY);
+        const pts = quickSelectStrokeRef.current;
+        const prev = pts[pts.length - 1];
+        if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 4) {
+          pts.push({ x: pt.x, y: pt.y });
+          const liveCanvas = liveBrushCanvasRef.current;
+          if (liveCanvas) {
+            const ctx = liveCanvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = 'rgba(56, 151, 240, 0.35)';
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, Math.max(4, cur.brushSettings.size / 2), 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+        return;
+      }
+
       if (marqueeStartRef.current) {
         const ms = marqueeStartRef.current;
         const pt = toLogical(e.clientX, e.clientY);
+        // Exact Photoshop Spacebar + Drag repositions the marquee anchor mid-draw!
+        if (cur.isSpaceHeld) {
+          ms.x += pt.x - ms.lastPtX;
+          ms.y += pt.y - ms.lastPtY;
+        }
+        ms.lastPtX = pt.x;
+        ms.lastPtY = pt.y;
         let x0 = ms.x;
         let y0 = ms.y;
         let w = pt.x - x0;
@@ -1585,16 +1848,18 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         const rh = Math.abs(h);
         const pts =
           ms.kind === 'ellipse'
-            ? buildEllipsePoints(rx, ry, rx + rw, ry + rh, 48)
+            ? buildEllipsePoints(rx, ry, rx + rw, ry + rh, 64)
             : buildRectPoints(rx, ry, rx + rw, ry + rh);
         activeLassoRef.current = pts;
         const liveD = selectionPointsToSvgPath(pts);
         if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', liveD);
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', liveD);
+        const wIn = (rw / Math.max(1, cur.workWidth)) * cur.widthInches;
+        const hIn = (rh / Math.max(1, cur.workHeight)) * cur.heightInches;
         setTransformHud({
           x: e.clientX + 16,
           y: e.clientY + 16,
-          text: `W: ${Math.round(rw)} px  H: ${Math.round(rh)} px`,
+          text: `W: ${wIn.toFixed(2)} in  H: ${hIn.toFixed(2)} in`,
         });
         return;
       }
@@ -1663,23 +1928,128 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         return;
       }
 
+      if (spotHealStrokeRef.current) {
+        const pt = toLogical(e.clientX, e.clientY);
+        const pts = spotHealStrokeRef.current;
+        const prevPt = pts[pts.length - 1];
+        pts.push({ x: pt.x, y: pt.y });
+        const liveCanvas = liveBrushCanvasRef.current;
+        if (liveCanvas) {
+          const ctx = liveCanvas.getContext('2d');
+          if (ctx) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.lineWidth = Math.max(4, cur.brushSettings?.size ?? 40);
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            if (prevPt) ctx.moveTo(prevPt.x, prevPt.y);
+            else ctx.moveTo(pt.x, pt.y);
+            ctx.lineTo(pt.x, pt.y);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+        return;
+      }
+
       if (activeStrokeRef.current) {
         const pt = toLogical(e.clientX, e.clientY);
         const s = activeStrokeRef.current;
         const prevPt = s.points[s.points.length - 1];
         s.points.push({ x: pt.x, y: pt.y });
-        const liveCanvas = liveBrushCanvasRef.current;
-        if (liveCanvas) {
-          const ctx = liveCanvas.getContext('2d');
-          if (ctx) {
-            const previewStroke: BrushStrokePath = {
-              ...s,
-              isEraser: false,
-              color: s.isEraser ? '#ff5f6d' : s.color,
-              opacity: s.isEraser ? Math.min(0.45, s.opacity) : s.opacity,
-              points: prevPt ? [prevPt, { x: pt.x, y: pt.y }] : [{ x: pt.x, y: pt.y }],
-            };
-            renderBrushStrokesToContext(ctx, [previewStroke], 1, 1);
+        const isMaskEdit = cur.activeEditTarget === 'mask';
+        const drawNow = () => {
+          const liveCanvas = liveBrushCanvasRef.current;
+          if (liveCanvas) {
+            const ctx = liveCanvas.getContext('2d');
+            if (ctx) {
+              ctx.save();
+              const selD =
+                cur.activeSelectionMask?.paths.length
+                  ? cur.activeSelectionMask.paths.map((p) => selectionPointsToSvgPath(p.points)).join(' ')
+                  : cur.selectionPath?.length && cur.selectionPath.length >= 3
+                  ? selectionPointsToSvgPath(cur.selectionPath)
+                  : '';
+              if (selD) {
+                try {
+                  ctx.clip(new Path2D(selD));
+                } catch {
+                  // Ignore invalid Path2D
+                }
+              }
+              const colLower = (s.color || '#000000').toLowerCase();
+              const isDarkHide =
+                colLower === '#000000' || colLower === '#000' || s.isEraser;
+              const previewStroke: BrushStrokePath = isMaskEdit
+                ? {
+                    ...s,
+                    isEraser: false,
+                    color: isDarkHide ? '#f43f5e' : '#22d3ee',
+                    opacity: Math.min(0.42, Math.max(0.18, s.opacity * 0.65)),
+                    points: prevPt ? [prevPt, { x: pt.x, y: pt.y }] : [{ x: pt.x, y: pt.y }],
+                  }
+                : {
+                    ...s,
+                    isEraser: false,
+                    color: s.isEraser ? '#ff5f6d' : s.color,
+                    opacity: s.isEraser ? Math.min(0.45, s.opacity) : s.opacity,
+                    points: prevPt ? [prevPt, { x: pt.x, y: pt.y }] : [{ x: pt.x, y: pt.y }],
+                  };
+              renderBrushStrokesToContext(ctx, [previewStroke], 1, 1);
+              ctx.restore();
+            }
+          }
+        };
+        if (maskPreviewRafRef.current) cancelAnimationFrame(maskPreviewRafRef.current);
+        maskPreviewRafRef.current = requestAnimationFrame(drawNow);
+
+        // Debounced live 64x64 grayscale mask thumbnail sync in LayersPanel (~80ms)
+        if (isMaskEdit && cur.onLiveMaskThumb) {
+          const primaryId = cur.selectedLayerIds[cur.selectedLayerIds.length - 1];
+          const primary = cur.sheet.layers.find((l) => l.id === primaryId);
+          if (primary && primary.hasLayerMask && !maskThumbTimerRef.current) {
+            maskThumbTimerRef.current = window.setTimeout(() => {
+              maskThumbTimerRef.current = null;
+              const tc = document.createElement('canvas');
+              tc.width = 64;
+              tc.height = 64;
+              const tctx = tc.getContext('2d');
+              if (!tctx) return;
+              tctx.fillStyle = primary.layerMaskInverted ? '#000000' : '#ffffff';
+              tctx.fillRect(0, 0, 64, 64);
+              const drawStrokes = () => {
+                const sx = 64 / Math.max(1, primary.width);
+                const sy = 64 / Math.max(1, primary.height);
+                if (primary.maskBrushStrokes?.length) {
+                  renderBrushStrokesToContext(tctx, primary.maskBrushStrokes, sx, sy);
+                }
+                if (activeStrokeRef.current) {
+                  const localPts = activeStrokeRef.current.points.map((p) => ({
+                    x: p.x - primary.x,
+                    y: p.y - primary.y,
+                  }));
+                  renderBrushStrokesToContext(
+                    tctx,
+                    [{ ...activeStrokeRef.current, points: localPts }],
+                    sx,
+                    sy
+                  );
+                }
+                cur.onLiveMaskThumb?.(primary.id, tc.toDataURL('image/png'));
+              };
+              if (primary.layerMaskSrc) {
+                const img = new Image();
+                img.onload = () => {
+                  tctx.drawImage(img, 0, 0, 64, 64);
+                  drawStrokes();
+                };
+                img.onerror = drawStrokes;
+                img.src = primary.layerMaskSrc;
+              } else {
+                drawStrokes();
+              }
+            }, 80);
           }
         }
         return;
@@ -1777,6 +2147,22 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
           cur.onMoveLayersBatch(moves, false);
         } else {
           const origCp = st.origLayer.clippedPhoto;
+          // If mask is UNLINKED and Mask Thumbnail is focused, move ONLY the mask offset independently!
+          if (
+            cur.activeEditTarget === 'mask' &&
+            st.origLayer.hasLayerMask &&
+            st.origLayer.layerMaskLinked === false
+          ) {
+            cur.onUpdateLayer(
+              st.layerId,
+              {
+                layerMaskOffsetX: Math.round((st.origLayer.layerMaskOffsetX || 0) + appliedDx),
+                layerMaskOffsetY: Math.round((st.origLayer.layerMaskOffsetY || 0) + appliedDy),
+              },
+              false
+            );
+            return;
+          }
           const movePatch: Partial<AlbumLayer> = { x: Math.round(nx), y: Math.round(ny) };
           if (st.origLayer.type === 'clip_box' && origCp) {
             const frozenRect = st.origPhotoRect || getClippedPhotoSheetRect(st.origLayer);
@@ -1806,197 +2192,6 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
           },
           false
         );
-      } else if (
-        st.mode === 'photo_resize' &&
-        st.handle &&
-        st.origLayer.clippedPhoto &&
-        st.origPhotoRect
-      ) {
-        const next = computePhotoshopResizeRect(st.origPhotoRect, st.handle, dx, dy, 24, mods);
-        cur.onUpdateLayer(
-          st.layerId,
-          {
-            clippedPhoto: {
-              ...st.origLayer.clippedPhoto,
-              lockedRect: {
-                x: Math.round(next.x),
-                y: Math.round(next.y),
-                width: Math.round(next.width),
-                height: Math.round(next.height),
-              },
-            },
-          },
-          false
-        );
-      } else if (st.mode === 'group_move' && st.origGroupLayers && cur.onTransformGroup) {
-        const updates: Array<{
-          id: string;
-          x: number;
-          y: number;
-          width: number;
-          height: number;
-          lockedRect?: { x: number; y: number; width: number; height: number };
-        }> = [];
-        st.origGroupLayers.forEach((orig, id) => {
-          updates.push({
-            id,
-            x: Math.round(orig.x + dx),
-            y: Math.round(orig.y + dy),
-            width: orig.width,
-            height: orig.height,
-            ...(orig.lockedRect
-              ? {
-                  lockedRect: {
-                    x: Math.round(orig.lockedRect.x + dx),
-                    y: Math.round(orig.lockedRect.y + dy),
-                    width: orig.lockedRect.width,
-                    height: orig.lockedRect.height,
-                  },
-                }
-              : {}),
-          });
-        });
-        cur.onTransformGroup(updates, false);
-      } else if (
-        st.mode === 'group_resize' &&
-        st.handle &&
-        st.origGroupBounds &&
-        st.origGroupLayers &&
-        cur.onTransformGroup
-      ) {
-        const ob = st.origGroupBounds;
-        const next = computePhotoshopResizeRect(ob, st.handle, dx, dy, 32, mods);
-        const sx = next.width / Math.max(1, ob.width);
-        const sy = next.height / Math.max(1, ob.height);
-        const updates: Array<{
-          id: string;
-          x: number;
-          y: number;
-          width: number;
-          height: number;
-          lockedRect?: { x: number; y: number; width: number; height: number };
-        }> = [];
-        st.origGroupLayers.forEach((orig, id) => {
-          updates.push({
-            id,
-            x: Math.round(next.x + (orig.x - ob.x) * sx),
-            y: Math.round(next.y + (orig.y - ob.y) * sy),
-            width: Math.max(16, Math.round(orig.width * sx)),
-            height: Math.max(16, Math.round(orig.height * sy)),
-            ...(orig.lockedRect
-              ? {
-                  lockedRect: {
-                    x: Math.round(next.x + (orig.lockedRect.x - ob.x) * sx),
-                    y: Math.round(next.y + (orig.lockedRect.y - ob.y) * sy),
-                    width: Math.max(12, Math.round(orig.lockedRect.width * sx)),
-                    height: Math.max(12, Math.round(orig.lockedRect.height * sy)),
-                  },
-                }
-              : {}),
-          });
-        });
-        cur.onTransformGroup(updates, false);
-      } else if (st.mode === 'resize' && st.handle) {
-        const isCorner =
-          st.handle === 'nw' || st.handle === 'ne' || st.handle === 'sw' || st.handle === 'se';
-        // Real Photoshop Ctrl+Drag corner = Free Distort / Perspective homography!
-        if (isCorner && mods.ctrl) {
-          const base = st.origLayer.perspectiveCorners || {
-            nw: { x: 0, y: 0 },
-            ne: { x: st.origLayer.width, y: 0 },
-            se: { x: st.origLayer.width, y: st.origLayer.height },
-            sw: { x: 0, y: st.origLayer.height },
-          };
-          const next = {
-            nw: { ...base.nw },
-            ne: { ...base.ne },
-            se: { ...base.se },
-            sw: { ...base.sw },
-          };
-          const h = st.handle as 'nw' | 'ne' | 'se' | 'sw';
-          next[h] = { x: base[h].x + dx, y: base[h].y + dy };
-          // Ctrl+Shift+Alt+Drag = Symmetrical Perspective
-          if (mods.shift && mods.alt) {
-            if (h === 'nw') next.ne = { x: base.ne.x - dx, y: base.ne.y + dy };
-            if (h === 'ne') next.nw = { x: base.nw.x - dx, y: base.nw.y + dy };
-            if (h === 'sw') next.se = { x: base.se.x - dx, y: base.se.y + dy };
-            if (h === 'se') next.sw = { x: base.sw.x - dx, y: base.sw.y + dy };
-          }
-          cur.onUpdateLayer(st.layerId, { perspectiveCorners: next }, false);
-          setTransformHud({
-            x: e.clientX + 16,
-            y: e.clientY + 16,
-            text: mods.shift && mods.alt ? 'Perspective' : 'Free Distort',
-          });
-          return;
-        }
-        const next = computePhotoshopResizeRect(
-          {
-            x: st.origLayer.x,
-            y: st.origLayer.y,
-            width: st.origLayer.width,
-            height: st.origLayer.height,
-          },
-          st.handle,
-          dx,
-          dy,
-          32,
-          mods
-        );
-        const resizePatch: Partial<AlbumLayer> = {
-          x: Math.round(next.x),
-          y: Math.round(next.y),
-          width: Math.round(next.width),
-          height: Math.round(next.height),
-        };
-        if (st.origLayer.type === 'clip_box' && st.origLayer.clippedPhoto) {
-          const origCp = st.origLayer.clippedPhoto;
-          const frozenRect =
-            origCp.lockedRect ||
-            (() => {
-              const f = computeFittedImageRect(
-                origCp.naturalWidth,
-                origCp.naturalHeight,
-                st.origLayer.width,
-                st.origLayer.height,
-                origCp.fitMode,
-                origCp.scale,
-                origCp.panX,
-                origCp.panY
-              );
-              return {
-                x: st.origLayer.x + f.offsetX,
-                y: st.origLayer.y + f.offsetY,
-                width: f.drawW,
-                height: f.drawH,
-              };
-            })();
-          resizePatch.clippedPhoto = {
-            ...origCp,
-            lockedRect: frozenRect,
-          };
-        }
-        setTransformHud({
-          x: e.clientX + 16,
-          y: e.clientY + 16,
-          text: `W: ${Math.round(next.width)} px  H: ${Math.round(next.height)} px`,
-        });
-        cur.onUpdateLayer(st.layerId, resizePatch, false);
-      } else if (
-        st.mode === 'rotate' &&
-        st.centerScreenX !== undefined &&
-        st.centerScreenY !== undefined
-      ) {
-        const angle = Math.atan2(e.clientY - st.centerScreenY, e.clientX - st.centerScreenX);
-        const deltaDeg = ((angle - (st.startAngle ?? 0)) * 180) / Math.PI;
-        let nextRot = Math.round(st.origLayer.rotation + deltaDeg);
-        if (e.shiftKey) nextRot = Math.round(nextRot / 15) * 15;
-        setTransformHud({
-          x: e.clientX + 16,
-          y: e.clientY + 16,
-          text: `∠ ${nextRot}°`,
-        });
-        cur.onUpdateLayer(st.layerId, { rotation: nextRot }, false);
       } else if (st.mode === 'pan_inner' && st.origLayer.clippedPhoto) {
         const panDx = dx / Math.max(1, st.origLayer.width);
         const panDy = dy / Math.max(1, st.origLayer.height);
@@ -2044,7 +2239,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       }
 
       const activePaint =
-        (refs.current.tool === 'brush' || refs.current.tool === 'eraser') &&
+        (refs.current.tool === 'brush' ||
+          refs.current.tool === 'eraser' ||
+          refs.current.tool === 'spot_heal') &&
         !refs.current.isSpaceHeld &&
         !refs.current.isAltHeld;
       if (brushCursorRef.current && activePaint) {
@@ -2075,7 +2272,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       }
     };
 
-    const handlePointerUp = () => {
+    const handlePointerUp = (e: PointerEvent) => {
       if (rafMoveRef.current !== null) {
         cancelAnimationFrame(rafMoveRef.current);
         rafMoveRef.current = null;
@@ -2086,6 +2283,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         return;
       }
       const cur = refs.current;
+
+      // HIGHEST PRIORITY: Finish active FreeTransformEngine drag cleanly (session stays open until Enter/Esc)
+      if (transformSessionRef.current?.activeDrag) {
+        transformSessionRef.current.activeDrag = null;
+        setTransformHud(null);
+        cur.onCommitHistory();
+        return;
+      }
 
       if (brushResizeDragRef.current) {
         brushResizeDragRef.current = null;
@@ -2149,26 +2354,195 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         return;
       }
 
+      if (shapeStartRef.current) {
+        const ss = shapeStartRef.current;
+        shapeStartRef.current = null;
+        if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
+        if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
+        const pt = toLogical(e.clientX, e.clientY);
+        let dx = pt.x - ss.x;
+        let dy = pt.y - ss.y;
+        if (e.shiftKey) {
+          const s = Math.max(Math.abs(dx), Math.abs(dy));
+          dx = dx < 0 ? -s : s;
+          dy = dy < 0 ? -s : s;
+        }
+        const rw = Math.abs(dx);
+        const rh = Math.abs(dy);
+        if (rw >= 6 && rh >= 6 && cur.shapeOptions && cur.onCreateShapeLayer) {
+          cur.onCreateShapeLayer(
+            {
+              x: Math.min(ss.x, ss.x + dx),
+              y: Math.min(ss.y, ss.y + dy),
+              width: rw,
+              height: rh,
+            },
+            cur.shapeOptions
+          );
+        }
+        return;
+      }
+
+      if (rubberBandRef.current) {
+        const rb = rubberBandRef.current;
+        rubberBandRef.current = null;
+        setRubberBandUi(null);
+        const dist = Math.hypot(e.clientX - rb.startClientX, e.clientY - rb.startClientY);
+        if (dist >= 4) {
+          const endLog = toLogical(e.clientX, e.clientY);
+          const rx0 = Math.min(rb.startLogX, endLog.x);
+          const ry0 = Math.min(rb.startLogY, endLog.y);
+          const rx1 = Math.max(rb.startLogX, endLog.x);
+          const ry1 = Math.max(rb.startLogY, endLog.y);
+          const hits: string[] = [];
+          for (const l of cur.sheet.layers) {
+            if (!l.visible || l.locked || l.type === 'background') continue;
+            const lx0 = l.x;
+            const ly0 = l.y;
+            const lx1 = l.x + l.width;
+            const ly1 = l.y + l.height;
+            if (lx1 >= rx0 && lx0 <= rx1 && ly1 >= ry0 && ly0 <= ry1) {
+              hits.push(l.id);
+            }
+          }
+          cur.onRubberBandSelect?.(hits, rb.mode);
+        } else {
+          onSelectLayer(null, 'single');
+        }
+        return;
+      }
+
+      if (objectSelectStartRef.current) {
+        const os = objectSelectStartRef.current;
+        objectSelectStartRef.current = null;
+        activeLassoRef.current = null;
+        if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
+        if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
+        const endPt = toLogical(e.clientX, e.clientY);
+        const rx = Math.min(os.x, endPt.x);
+        const ry = Math.min(os.y, endPt.y);
+        const rw = Math.abs(endPt.x - os.x);
+        const rh = Math.abs(endPt.y - os.y);
+        if (rw >= 6 && rh >= 6) {
+          const primaryId = cur.selectedLayerIds[cur.selectedLayerIds.length - 1];
+          const target =
+            cur.sheet.layers.find((l) => l.id === primaryId && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto))) ||
+            [...cur.sheet.layers].reverse().find((l) => l.visible && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto)));
+          if (target) {
+            const srcUrl =
+              target.type === 'clip_box' && target.clippedPhoto
+                ? target.clippedPhoto.pfixPreviewSrc || target.clippedPhoto.src
+                : target.pfixPreviewSrc || target.imageSrc;
+            if (srcUrl) {
+              const img = new Image();
+              if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
+              img.onload = () => {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext('2d')?.drawImage(img, 0, 0);
+                const layerRect = { x: target.x, y: target.y, width: target.width, height: target.height };
+                const poly = selectObjectInRect(c, { x: rx, y: ry, width: rw, height: rh }, layerRect);
+                if (poly.length >= 3) {
+                  const nextMask = combineSelection(cur.activeSelectionMask || null, poly, 'freehand', os.combineOp);
+                  cur.onChangeSelectionMask?.(nextMask);
+                  cur.onChangeSelectionPath?.(poly);
+                }
+              };
+              img.src = srcUrl;
+            }
+          }
+        }
+        return;
+      }
+
+      if (quickSelectStrokeRef.current) {
+        const stroke = quickSelectStrokeRef.current;
+        quickSelectStrokeRef.current = null;
+        const liveCanvas = liveBrushCanvasRef.current;
+        if (liveCanvas) {
+          const ctx = liveCanvas.getContext('2d');
+          if (ctx) ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+        }
+        if (stroke.length > 0) {
+          const primaryId = cur.selectedLayerIds[cur.selectedLayerIds.length - 1];
+          const target =
+            cur.sheet.layers.find((l) => l.id === primaryId && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto))) ||
+            [...cur.sheet.layers].reverse().find((l) => l.visible && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto)));
+          if (target) {
+            const srcUrl =
+              target.type === 'clip_box' && target.clippedPhoto
+                ? target.clippedPhoto.pfixPreviewSrc || target.clippedPhoto.src
+                : target.pfixPreviewSrc || target.imageSrc;
+            if (srcUrl) {
+              const effOp: SelectionCombineOp =
+                e.shiftKey && e.altKey ? 'intersect' : e.shiftKey ? 'add' : e.altKey ? 'subtract' : cur.selectionCombineOp || 'replace';
+              const img = new Image();
+              if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
+              img.onload = () => {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext('2d')?.drawImage(img, 0, 0);
+                const layerRect = { x: target.x, y: target.y, width: target.width, height: target.height };
+                const poly = quickSelectBrush(c, stroke, layerRect, Math.max(8, cur.brushSettings.size / 2));
+                if (poly.length >= 3) {
+                  const nextMask = combineSelection(cur.activeSelectionMask || null, poly, 'freehand', effOp);
+                  cur.onChangeSelectionMask?.(nextMask);
+                  cur.onChangeSelectionPath?.(poly);
+                }
+              };
+              img.src = srcUrl;
+            }
+          }
+        }
+        return;
+      }
+
       if (marqueeStartRef.current) {
+        const ms = marqueeStartRef.current;
         marqueeStartRef.current = null;
         const pts = activeLassoRef.current;
         activeLassoRef.current = null;
         if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
         if (pts && pts.length >= 3) {
-          cur.onChangeSelectionPath?.(pts);
+          const nextMask = combineSelection(cur.activeSelectionMask || null, pts, ms.kind, ms.combineOp);
+          cur.onChangeSelectionMask?.(nextMask);
+          if (ms.combineOp === 'replace') {
+            cur.onChangeSelectionPath?.(pts);
+          } else if (nextMask) {
+            // Keep selectionPath pointing to latest added path for patch/fill backwards compat
+            const firstAdd = nextMask.paths.find((p) => p.op === 'add');
+            cur.onChangeSelectionPath?.(firstAdd ? firstAdd.points : pts);
+          }
         }
         return;
       }
 
       if (activeLassoRef.current) {
         const pts = activeLassoRef.current;
+        const effOp = activeLassoOpRef.current || cur.selectionCombineOp || 'replace';
         activeLassoRef.current = null;
+        activeLassoOpRef.current = 'replace';
         if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
         if (pts.length >= 3) {
-          cur.onChangeSelectionPath?.(pts);
-        } else {
+          const nextMask = combineSelection(
+            cur.activeSelectionMask || null,
+            pts,
+            'freehand',
+            effOp
+          );
+          cur.onChangeSelectionMask?.(nextMask);
+          if (effOp === 'replace') {
+            cur.onChangeSelectionPath?.(pts);
+          } else if (nextMask) {
+            const firstAdd = nextMask.paths.find((p) => p.op === 'add');
+            cur.onChangeSelectionPath?.(firstAdd ? firstAdd.points : null);
+          }
+        } else if (effOp === 'replace') {
+          cur.onChangeSelectionMask?.(null);
           cur.onChangeSelectionPath?.(null);
         }
         return;
@@ -2184,6 +2558,30 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         }
         if (finishedBg.points.length > 0 && cur.onPFixBgStroke) {
           cur.onPFixBgStroke(finishedBg.mode, finishedBg.points, finishedBg.radiusNorm);
+        }
+        return;
+      }
+
+      if (spotHealStrokeRef.current) {
+        const pts = spotHealStrokeRef.current;
+        spotHealStrokeRef.current = null;
+        const liveCanvas = liveBrushCanvasRef.current;
+        if (liveCanvas) {
+          const ctx = liveCanvas.getContext('2d');
+          if (ctx) ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+        }
+        if (pts.length > 0 && cur.onApplySpotHeal) {
+          const primaryId = cur.selectedLayerIds[cur.selectedLayerIds.length - 1];
+          const primary = cur.sheet.layers.find((l) => l.id === primaryId);
+          const target =
+            primary && (primary.type === 'image' || (primary.type === 'clip_box' && primary.clippedPhoto))
+              ? primary
+              : [...cur.sheet.layers]
+                  .reverse()
+                  .find((l) => l.visible && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto)));
+          if (target) {
+            cur.onApplySpotHeal(target.id, pts, Math.max(4, (cur.brushSettings?.size ?? 40) / 2));
+          }
         }
         return;
       }
@@ -2205,27 +2603,86 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
           primary.clippedPhoto &&
           primary.photoMask?.enabled
         ) {
+          const cx = primary.x + primary.width / 2;
+          const cy = primary.y + primary.height / 2;
+          const invRad = -((primary.rotation || 0) * Math.PI) / 180;
+          const cosI = Math.cos(invRad);
+          const sinI = Math.sin(invRad);
           const localStroke: BrushStrokePath = {
             ...finished,
             color: finished.isEraser ? '#000000' : finished.color,
             isEraser: false,
-            points: finished.points.map((p) => ({
-              x: p.x - primary.x,
-              y: p.y - primary.y,
-            })),
+            points: finished.points.map((p) => {
+              const dxp = p.x - cx;
+              const dyp = p.y - cy;
+              return {
+                x: dxp * cosI - dyp * sinI + primary.width / 2,
+                y: dxp * sinI + dyp * cosI + primary.height / 2,
+              };
+            }),
           };
           cur.onAddMaskBrushStroke(primary.id, localStroke, 'photo');
-        } else if (primary && primary.hasLayerMask && primary.type !== 'background') {
+        } else if (
+          primary &&
+          primary.hasLayerMask &&
+          primary.type !== 'background' &&
+          cur.activeEditTarget === 'mask'
+        ) {
+          const cx = primary.x + primary.width / 2;
+          const cy = primary.y + primary.height / 2;
+          const invRad = -((primary.rotation || 0) * Math.PI) / 180;
+          const cosI = Math.cos(invRad);
+          const sinI = Math.sin(invRad);
           const localStroke: BrushStrokePath = {
             ...finished,
             color: finished.isEraser ? '#000000' : finished.color,
             isEraser: false,
-            points: finished.points.map((p) => ({
-              x: p.x - primary.x,
-              y: p.y - primary.y,
-            })),
+            points: finished.points.map((p) => {
+              const dxp = p.x - cx;
+              const dyp = p.y - cy;
+              return {
+                x: dxp * cosI - dyp * sinI + primary.width / 2,
+                y: dxp * sinI + dyp * cosI + primary.height / 2,
+              };
+            }),
           };
           cur.onAddMaskBrushStroke(primary.id, localStroke, 'slot');
+          if (maskThumbTimerRef.current) {
+            window.clearTimeout(maskThumbTimerRef.current);
+            maskThumbTimerRef.current = null;
+          }
+          if (maskPreviewRafRef.current) {
+            cancelAnimationFrame(maskPreviewRafRef.current);
+            maskPreviewRafRef.current = null;
+          }
+          if (cur.onLiveMaskThumb) {
+            const tc = document.createElement('canvas');
+            tc.width = 64;
+            tc.height = 64;
+            const tctx = tc.getContext('2d');
+            if (tctx) {
+              tctx.fillStyle = primary.layerMaskInverted ? '#000000' : '#ffffff';
+              tctx.fillRect(0, 0, 64, 64);
+              const finishThumb = () => {
+                const sx = 64 / Math.max(1, primary.width);
+                const sy = 64 / Math.max(1, primary.height);
+                const allStrokes = [...(primary.maskBrushStrokes || []), localStroke];
+                renderBrushStrokesToContext(tctx, allStrokes, sx, sy);
+                cur.onLiveMaskThumb?.(primary.id, tc.toDataURL('image/png'));
+              };
+              if (primary.layerMaskSrc) {
+                const img = new Image();
+                img.onload = () => {
+                  tctx.drawImage(img, 0, 0, 64, 64);
+                  finishThumb();
+                };
+                img.onerror = finishThumb;
+                img.src = primary.layerMaskSrc;
+              } else {
+                finishThumb();
+              }
+            }
+          }
         } else {
           cur.onAddBrushStroke(finished);
         }
@@ -2238,15 +2695,37 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       setSnapGuides({ v: null, h: null });
     };
 
+    // Re-evaluate active FreeTransformEngine drag immediately when Shift / Alt / Ctrl changes mid-drag
+    const handleModKeyRefresh = (e: KeyboardEvent) => {
+      if (e.key !== 'Shift' && e.key !== 'Alt' && e.key !== 'Control' && e.key !== 'Meta') return;
+      if ((!transformSessionRef.current?.activeDrag && !interactionRef.current) || !latestMoveEvent) return;
+      const synthetic = new PointerEvent('pointermove', {
+        clientX: latestMoveEvent.clientX,
+        clientY: latestMoveEvent.clientY,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+      });
+      latestMoveEvent = synthetic;
+      if (rafMoveRef.current === null) {
+        rafMoveRef.current = requestAnimationFrame(processPointerMove);
+      }
+    };
+
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('keydown', handleModKeyRefresh);
+    window.addEventListener('keyup', handleModKeyRefresh);
     return () => {
       if (rafMoveRef.current !== null) cancelAnimationFrame(rafMoveRef.current);
       if (pickedTimerRef.current !== null) window.clearTimeout(pickedTimerRef.current);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('keydown', handleModKeyRefresh);
+      window.removeEventListener('keyup', handleModKeyRefresh);
     };
   }, []);
 
@@ -2278,6 +2757,23 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   };
 
   const beginLayerDrag = (e: React.PointerEvent, layer: AlbumLayer) => {
+    // HIGHEST PRIORITY: While FreeTransformEngine session is active, route ALL pointer drags exclusively to it!
+    if (transformSessionRef.current && e.button === 0) {
+      const pt = toLogical(e.clientX, e.clientY);
+      const hit = hitTestTransformSession(
+        transformSessionRef.current.curBox,
+        pt.x,
+        pt.y,
+        viewRef.current.scale
+      );
+      if (hit) {
+        e.preventDefault();
+        e.stopPropagation();
+        startTransformDrag(transformSessionRef.current, hit, pt.x, pt.y, sheet.layers);
+        return;
+      }
+      return;
+    }
     if (beginViewportPan(e)) return;
     if (e.button !== 0) return;
 
@@ -2301,8 +2797,62 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
 
     const isAdditive = e.shiftKey || e.ctrlKey || e.metaKey;
     const alreadySelected = selectedLayerIds.includes(layer.id);
-    if (isAdditive) {
+
+    // Item 11: When Auto-Select is UNCHECKED in Move tool, dragging moves active selected layer(s) without switching selection!
+    if (tool === 'move' && !autoSelect && !isAdditive && selectedLayerIds.length > 0) {
+      // keep existing selectedLayerIds
+    } else if (isAdditive) {
       onSelectLayer(layer.id, 'toggle');
+    } else if (
+      tool === 'move' &&
+      autoSelect &&
+      !alreadySelected &&
+      autoSelectTarget === 'group' &&
+      layer.psdGroupPath &&
+      layer.psdGroupPath.length > 0
+    ) {
+      const grp = layer.psdGroupPath[0];
+      const grpIds = sheet.layers
+        .filter((l) => l.visible && !l.locked && l.type !== 'background' && l.psdGroupPath?.[0] === grp)
+        .map((l) => l.id);
+      if (grpIds.length > 0 && onRubberBandSelect) {
+        onRubberBandSelect(grpIds, 'replace');
+      } else {
+        onSelectLayer(layer.id, 'single');
+      }
+    } else if (
+      tool === 'move' &&
+      autoSelect &&
+      !alreadySelected &&
+      layer.type === 'clip_box' &&
+      layer.clippedPhoto &&
+      onSelectClipPhoto
+    ) {
+      // Item 14: Clicking a clipped photo inside a clip_box selects the CLIPPED PHOTO FIRST, not the base RAPID_CLIP_BOX!
+      const pRect = getClippedPhotoSheetRect(layer);
+      const pt = toLogical(e.clientX, e.clientY);
+      const insidePhoto =
+        pRect &&
+        pt.x >= pRect.x &&
+        pt.x <= pRect.x + pRect.width &&
+        pt.y >= pRect.y &&
+        pt.y <= pRect.y + pRect.height;
+      if (insidePhoto) {
+        onSelectClipPhoto(layer.id);
+        if (!layer.locked && layer.clippedPhoto) {
+          interactionRef.current = {
+            mode: 'photo_move',
+            layerId: layer.id,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            origLayer: shallowCloneLayer(layer),
+            origPhotoRect: pRect,
+          };
+          return;
+        }
+      } else if (!alreadySelected) {
+        onSelectLayer(layer.id, 'single');
+      }
     } else if (!alreadySelected) {
       onSelectLayer(layer.id, 'single');
     }
@@ -2328,6 +2878,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     if (
       alreadySelected &&
       !isAdditive &&
+      selectedLayerIds.length === 1 &&
       selectedClipTarget === 'photo' &&
       layer.type === 'clip_box' &&
       layer.clippedPhoto
@@ -2391,8 +2942,8 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       return;
     }
 
-    // Zoom tool (Z): Click zoom in, Alt+Click zoom out, drag right/left scrubby zoom!
-    if (tool === 'zoom' && e.button === 0) {
+    // Zoom tool (Z) OR temporary Z hold Scrubby Zoom: Click zoom in, Alt+Click zoom out, drag right/down IN, left/up OUT!
+    if ((tool === 'zoom' || isZHeld) && e.button === 0) {
       e.stopPropagation();
       if (e.altKey) {
         const v = viewRef.current;
@@ -2411,6 +2962,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       }
       scrubbyZoomRef.current = {
         startX: e.clientX,
+        startY: e.clientY,
         origScale: viewRef.current.scale,
         anchorX: e.clientX,
         anchorY: e.clientY,
@@ -2419,28 +2971,42 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       return;
     }
 
-    // Alt+Click Eyedropper anywhere on sheet!
-    if (e.altKey && e.button === 0) {
-      e.preventDefault();
-      e.stopPropagation();
-      sampleColorAt(e.clientX, e.clientY);
-      return;
-    }
-
     // Marquee (M), Polygonal Lasso (Shift+L), Freehand Lasso (L), and Patch (J) Tools
+    // CRITICAL: Must run BEFORE Alt+Click Eyedropper so Alt+Drag performs Boolean SUBTRACT!
     if (isSelectionTool && e.button === 0) {
       e.stopPropagation();
       const pt = toLogical(e.clientX, e.clientY);
+      const effectiveOp: SelectionCombineOp =
+        e.shiftKey && e.altKey
+          ? 'intersect'
+          : e.shiftKey
+          ? 'add'
+          : e.altKey
+          ? 'subtract'
+          : selectionCombineOp || 'replace';
       if (
         tool === 'patch' &&
-        selectionPath &&
-        selectionPath.length >= 3 &&
-        pointInPolygon(pt.x, pt.y, selectionPath)
+        !e.shiftKey &&
+        !e.altKey &&
+        (pointInSelectionMask(pt.x, pt.y, activeSelectionMask || null, selectionPath) ||
+          (selectionPath && selectionPath.length >= 3 && pointInPolygon(pt.x, pt.y, selectionPath)))
       ) {
+        const primaryForPatch = sheet.layers.find(
+          (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]
+        );
+        if (
+          activeEditTarget !== 'mask' &&
+          primaryForPatch &&
+          (primaryForPatch.isSmartObject ||
+            (primaryForPatch.type === 'clip_box' && primaryForPatch.clippedPhoto?.isSmartObject))
+        ) {
+          setSmartObjectGuardLayerId(primaryForPatch.id);
+          return;
+        }
         activePatchDragRef.current = {
           startX: pt.x,
           startY: pt.y,
-          points: selectionPath,
+          points: selectionPath || activeSelectionMask?.paths[0]?.points || [],
           dx: 0,
           dy: 0,
         };
@@ -2455,8 +3021,8 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         if (target) {
           const src =
             target.type === 'image'
-              ? target.pfixPreviewSrc || target.imageSrc
-              : target.clippedPhoto?.pfixPreviewSrc || target.clippedPhoto?.src;
+              ? target.nativeSrc || target.pfixOriginalSrc || target.imageSrc
+              : target.clippedPhoto?.nativeSrc || target.clippedPhoto?.pfixOriginalSrc || target.clippedPhoto?.src;
           if (src) {
             setPatchPreview({
               src,
@@ -2471,11 +3037,72 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         }
         return;
       }
+      if (tool === 'magic_wand') {
+        const primaryId = selectedLayerIds[selectedLayerIds.length - 1];
+        const target =
+          sheet.layers.find((l) => l.id === primaryId && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto))) ||
+          [...sheet.layers].reverse().find((l) => l.visible && (l.type === 'image' || (l.type === 'clip_box' && l.clippedPhoto)));
+        if (target) {
+          const srcUrl =
+            target.type === 'clip_box' && target.clippedPhoto
+              ? target.clippedPhoto.pfixPreviewSrc || target.clippedPhoto.src
+              : target.pfixPreviewSrc || target.imageSrc;
+          if (srcUrl) {
+            const img = new Image();
+            if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
+            img.onload = () => {
+              const c = document.createElement('canvas');
+              c.width = img.naturalWidth;
+              c.height = img.naturalHeight;
+              c.getContext('2d')?.drawImage(img, 0, 0);
+              const layerRect = { x: target.x, y: target.y, width: target.width, height: target.height };
+              const poly = magicWandSelect(c, pt.x, pt.y, layerRect, {
+                sampleSize: wandOptions.sampleSize,
+                tolerance: wandOptions.tolerance,
+                contiguous: wandOptions.contiguous,
+                antiAlias: wandOptions.antiAlias,
+              });
+              if (poly.length >= 3) {
+                const nextMask = combineSelection(activeSelectionMask || null, poly, 'freehand', effectiveOp);
+                onChangeSelectionMask?.(nextMask);
+                onChangeSelectionPath?.(poly);
+              }
+            };
+            img.src = srcUrl;
+          }
+        }
+        return;
+      }
+      if (tool === 'object_select') {
+        objectSelectStartRef.current = { x: pt.x, y: pt.y, combineOp: effectiveOp };
+        activeLassoRef.current = [{ x: pt.x, y: pt.y }];
+        return;
+      }
+      if (tool === 'quick_select') {
+        quickSelectStrokeRef.current = [{ x: pt.x, y: pt.y }];
+        const liveCanvas = liveBrushCanvasRef.current;
+        if (liveCanvas) {
+          if (liveCanvas.width !== workWidth) liveCanvas.width = workWidth;
+          if (liveCanvas.height !== workHeight) liveCanvas.height = workHeight;
+          const ctx = liveCanvas.getContext('2d');
+          if (ctx) {
+            ctx.clearRect(0, 0, workWidth, workHeight);
+            ctx.fillStyle = 'rgba(56, 151, 240, 0.35)';
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, Math.max(4, brushSettings.size / 2), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        return;
+      }
       if (tool === 'marquee_rect' || tool === 'marquee_ellipse') {
         marqueeStartRef.current = {
           x: pt.x,
           y: pt.y,
+          lastPtX: pt.x,
+          lastPtY: pt.y,
           kind: tool === 'marquee_ellipse' ? 'ellipse' : 'rect',
+          combineOp: effectiveOp,
         };
         activeLassoRef.current = [{ x: pt.x, y: pt.y }];
         return;
@@ -2486,9 +3113,19 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
           polyLassoRef.current = [];
           if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
           if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
-          onChangeSelectionPath?.(pts);
+          const polyOp = activeLassoOpRef.current || effectiveOp;
+          activeLassoOpRef.current = 'replace';
+          const nextMask = combineSelection(activeSelectionMask || null, pts, 'freehand', polyOp);
+          onChangeSelectionMask?.(nextMask);
+          if (polyOp === 'replace') {
+            onChangeSelectionPath?.(pts);
+          } else if (nextMask) {
+            const firstAdd = nextMask.paths.find((p) => p.op === 'add');
+            onChangeSelectionPath?.(firstAdd ? firstAdd.points : null);
+          }
           return;
         }
+        if (pts.length === 0) activeLassoOpRef.current = effectiveOp;
         pts.push({ x: pt.x, y: pt.y });
         polyLassoRef.current = pts;
         const liveD = selectionPointsToSvgPath(pts);
@@ -2496,6 +3133,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', liveD);
         return;
       }
+      activeLassoOpRef.current = effectiveOp;
       activeLassoRef.current = [{ x: pt.x, y: pt.y }];
       const startD = selectionPointsToSvgPath(activeLassoRef.current);
       if (liveLassoUnderPathRef.current) {
@@ -2504,6 +3142,21 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       if (liveLassoPathRef.current) {
         liveLassoPathRef.current.setAttribute('d', startD);
       }
+      return;
+    }
+
+    if (tool === 'shape' && e.button === 0) {
+      e.stopPropagation();
+      const pt = toLogical(e.clientX, e.clientY);
+      shapeStartRef.current = { x: pt.x, y: pt.y };
+      return;
+    }
+
+    // Alt+Click Eyedropper anywhere on sheet (runs AFTER selection tools so Alt+Drag subtracts!)
+    if (e.altKey && e.button === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      sampleColorAt(e.clientX, e.clientY);
       return;
     }
 
@@ -2545,8 +3198,52 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       return;
     }
 
+    if (tool === 'spot_heal' && e.button === 0) {
+      e.stopPropagation();
+      const primaryForHeal = sheet.layers.find(
+        (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]
+      );
+      if (
+        activeEditTarget !== 'mask' &&
+        primaryForHeal &&
+        (primaryForHeal.isSmartObject ||
+          (primaryForHeal.type === 'clip_box' && primaryForHeal.clippedPhoto?.isSmartObject))
+      ) {
+        setSmartObjectGuardLayerId(primaryForHeal.id);
+        return;
+      }
+      const pt = toLogical(e.clientX, e.clientY);
+      spotHealStrokeRef.current = [{ x: pt.x, y: pt.y }];
+      const liveCanvas = liveBrushCanvasRef.current;
+      if (liveCanvas) {
+        if (liveCanvas.width !== workWidth) liveCanvas.width = workWidth;
+        if (liveCanvas.height !== workHeight) liveCanvas.height = workHeight;
+        const ctx = liveCanvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, workWidth, workHeight);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, Math.max(3, brushSettings.size / 2), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      return;
+    }
+
     if (isPaintTool && e.button === 0) {
       e.stopPropagation();
+      const primaryForPaint = sheet.layers.find(
+        (l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]
+      );
+      if (
+        activeEditTarget !== 'mask' &&
+        primaryForPaint &&
+        (primaryForPaint.isSmartObject ||
+          (primaryForPaint.type === 'clip_box' && primaryForPaint.clippedPhoto?.isSmartObject))
+      ) {
+        setSmartObjectGuardLayerId(primaryForPaint.id);
+        return;
+      }
       const pt = toLogical(e.clientX, e.clientY);
       const strokePoints =
         e.shiftKey && lastBrushPtRef.current
@@ -2581,6 +3278,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         const ctx = liveCanvas.getContext('2d');
         if (ctx) {
           ctx.clearRect(0, 0, workWidth, workHeight);
+          ctx.save();
+          if (selectionSvgD) {
+            try {
+              ctx.clip(new Path2D(selectionSvgD));
+            } catch {
+              // ignore invalid path
+            }
+          }
           renderBrushStrokesToContext(
             ctx,
             [
@@ -2594,6 +3299,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
             1,
             1
           );
+          ctx.restore();
         }
       }
     }
@@ -2630,41 +3336,6 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     );
   };
 
-  const beginResize = (e: React.PointerEvent, layer: AlbumLayer, handle: HandleDir) => {
-    if (beginViewportPan(e)) return;
-    e.stopPropagation();
-    if (layer.locked) return;
-    interactionRef.current = {
-      mode: 'resize',
-      layerId: layer.id,
-      handle,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      origLayer: shallowCloneLayer(layer),
-    };
-  };
-
-  const beginRotate = (e: React.PointerEvent, layer: AlbumLayer) => {
-    if (beginViewportPan(e)) return;
-    e.stopPropagation();
-    if (layer.locked || !viewportRef.current) return;
-    const rect = viewportRef.current.getBoundingClientRect();
-    const v = viewRef.current;
-    const cx = rect.left + v.x + (layer.x + layer.width / 2) * v.scale;
-    const cy = rect.top + v.y + (layer.y + layer.height / 2) * v.scale;
-    const startAngle = Math.atan2(e.clientY - cy, e.clientX - cx);
-    interactionRef.current = {
-      mode: 'rotate',
-      layerId: layer.id,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      origLayer: shallowCloneLayer(layer),
-      centerScreenX: cx,
-      centerScreenY: cy,
-      startAngle,
-    };
-  };
-
   const beginPhotoMove = (e: React.PointerEvent, layer: AlbumLayer) => {
     if (beginViewportPan(e)) return;
     e.stopPropagation();
@@ -2681,34 +3352,30 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     };
   };
 
-  const beginPhotoResize = (e: React.PointerEvent, layer: AlbumLayer, handle: HandleDir) => {
-    if (beginViewportPan(e)) return;
-    e.stopPropagation();
-    if (layer.locked || !layer.clippedPhoto) return;
-    const pRect = getClippedPhotoSheetRect(layer);
-    if (!pRect) return;
-    interactionRef.current = {
-      mode: 'photo_resize',
-      layerId: layer.id,
-      handle,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      origLayer: shallowCloneLayer(layer),
-      origPhotoRect: pRect,
-    };
-  };
-
   const selectedLayer = sheet.layers.find((l) => l.id === primarySelectedId) || null;
   const selectedSet = new Set(selectedLayerIds);
   const cropLayer = sheet.layers.find((l) => l.id === cropEditLayerId) || null;
 
+  const multiTransformActive =
+    tool === 'transform' &&
+    (!activeGroupIds || activeGroupIds.length === 0) &&
+    selectedLayerIds.length > 1;
+
   const groupMemberLayers = useMemo(() => {
-    if (!activeGroupIds || activeGroupIds.length === 0) return [];
-    const idSet = new Set(activeGroupIds);
-    return sheet.layers.filter(
-      (l) => idSet.has(l.id) && l.visible && l.type !== 'background' && l.type !== 'brush'
-    );
-  }, [activeGroupIds, sheet.layers]);
+    if (activeGroupIds && activeGroupIds.length > 0) {
+      const idSet = new Set(activeGroupIds);
+      return sheet.layers.filter(
+        (l) => idSet.has(l.id) && l.visible && l.type !== 'background' && l.type !== 'brush'
+      );
+    }
+    if (multiTransformActive) {
+      const idSet = new Set(selectedLayerIds);
+      return sheet.layers.filter(
+        (l) => idSet.has(l.id) && l.visible && l.type !== 'background' && l.type !== 'brush'
+      );
+    }
+    return [];
+  }, [activeGroupIds, multiTransformActive, selectedLayerIds, sheet.layers]);
 
   const groupBounds = useMemo(() => {
     if (groupMemberLayers.length === 0) return null;
@@ -2755,44 +3422,6 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     interactionRef.current = {
       mode: 'group_move',
       layerId: groupMemberLayers[0].id,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      origLayer: shallowCloneLayer(groupMemberLayers[0]),
-      origGroupBounds: { ...groupBounds },
-      origGroupLayers,
-    };
-  };
-
-  const beginGroupResize = (e: React.PointerEvent, handle: HandleDir) => {
-    if (beginViewportPan(e)) return;
-    if (e.button !== 0 || !groupBounds || groupMemberLayers.length === 0) return;
-    e.stopPropagation();
-    const origGroupLayers = new Map<
-      string,
-      {
-        x: number;
-        y: number;
-        width: number;
-        height: number;
-        lockedRect?: { x: number; y: number; width: number; height: number };
-      }
-    >();
-    for (const l of groupMemberLayers) {
-      if (l.locked) continue;
-      const pRect = l.type === 'clip_box' && l.clippedPhoto ? getClippedPhotoSheetRect(l) : null;
-      origGroupLayers.set(l.id, {
-        x: l.x,
-        y: l.y,
-        width: l.width,
-        height: l.height,
-        ...(pRect ? { lockedRect: pRect } : {}),
-      });
-    }
-    if (origGroupLayers.size === 0) return;
-    interactionRef.current = {
-      mode: 'group_resize',
-      layerId: groupMemberLayers[0].id,
-      handle,
       startClientX: e.clientX,
       startClientY: e.clientY,
       origLayer: shallowCloneLayer(groupMemberLayers[0]),
@@ -2858,16 +3487,25 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     }
   };
 
-  const selectionSvgD = useMemo(
-    () => (selectionPath && selectionPath.length >= 3 ? selectionPointsToSvgPath(selectionPath) : ''),
-    [selectionPath]
-  );
+  const selectionSvgD = useMemo(() => {
+    if (activeSelectionMask && activeSelectionMask.paths.length > 0) {
+      return activeSelectionMask.paths
+        .map((sp) => selectionPointsToSvgD(sp.points))
+        .filter(Boolean)
+        .join(' ');
+    }
+    return selectionPath && selectionPath.length >= 3 ? selectionPointsToSvgPath(selectionPath) : '';
+  }, [activeSelectionMask, selectionPath]);
 
   const viewportCursor = isSpaceHeld
     ? isPanning
       ? 'cursor-grabbing'
       : 'cursor-grab'
-    : isAltHeld && tool !== 'zoom'
+    : tool === 'zoom' || isZHeld
+    ? isAltHeld
+      ? 'cursor-zoom-out'
+      : 'cursor-zoom-in'
+    : isAltHeld && !isSelectionTool
     ? 'cursor-eyedropper'
     : isPaintTool || isPFixBrush
     ? 'cursor-none'
@@ -2875,8 +3513,8 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     ? 'cursor-lasso'
     : tool === 'patch'
     ? 'cursor-patch'
-    : tool === 'zoom'
-    ? 'cursor-zoom-in'
+    : isSelectionTool
+    ? 'cursor-crosshair'
     : '';
 
   const initialPct = `${Math.round(viewRef.current.scale * 100)}%`;
@@ -3073,6 +3711,24 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
             setCursorLogical(null);
           }}
           onPointerDown={(e) => {
+            // HIGHEST PRIORITY: FreeTransformEngine intercepts ALL clicks when transformSession is active!
+            if (transformSessionRef.current && e.button === 0) {
+              const pt = toLogical(e.clientX, e.clientY);
+              const hit = hitTestTransformSession(
+                transformSessionRef.current.curBox,
+                pt.x,
+                pt.y,
+                viewRef.current.scale
+              );
+              if (hit) {
+                e.preventDefault();
+                e.stopPropagation();
+                startTransformDrag(transformSessionRef.current, hit, pt.x, pt.y, sheet.layers);
+                return;
+              }
+              e.stopPropagation();
+              return;
+            }
             if (beginViewportPan(e)) return;
             if (e.altKey && e.button === 0 && tool !== 'zoom') {
               e.preventDefault();
@@ -3080,6 +3736,20 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
               return;
             }
             if (isPaintTool || isPFixBrush || isSelectionTool) return;
+            if (tool === 'move' && autoSelect && e.button === 0) {
+              const pt = toLogical(e.clientX, e.clientY);
+              rubberBandRef.current = {
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                startLogX: pt.x,
+                startLogY: pt.y,
+                mode: e.shiftKey ? 'add' : e.altKey ? 'subtract' : 'replace',
+              };
+              setRubberBandUi({ left: e.clientX, top: e.clientY, width: 0, height: 0 });
+              setEditingTextId(null);
+              if (cropEditLayerId) onEnterCropEdit(null);
+              return;
+            }
             onSelectLayer(null, 'single');
             setEditingTextId(null);
             if (cropEditLayerId) onEnterCropEdit(null);
@@ -3551,7 +4221,16 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                                 }}
                               />
                             ) : (
-                              <div className="relative w-full h-full flex items-center">
+                              <div
+                                className="relative w-full h-full flex items-center"
+                                style={{
+                                  transform:
+                                    (layer.textScaleX ?? 1) !== 1 || (layer.textScaleY ?? 1) !== 1
+                                      ? `scale(${layer.textScaleX ?? 1}, ${layer.textScaleY ?? 1})`
+                                      : undefined,
+                                  transformOrigin: 'center center',
+                                }}
+                              >
                                 <div
                                   className="w-full h-full flex items-center whitespace-pre-wrap"
                                   style={{
@@ -3693,7 +4372,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                                 draggable={false}
                                 decoding="async"
                                 referrerPolicy="no-referrer"
-                                className="w-full h-full object-contain pointer-events-none"
+                                className="w-full h-full object-fill pointer-events-none"
                               />
                             ) : layer.brushStrokes?.length ? (
                               <BrushLayerCanvas
@@ -3858,13 +4537,13 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                       stroke="none"
                       className="selection-highlight-fill"
                     />
-                    {/* Razor-sharp 1px screen-space dark under-stroke */}
+                    {/* Crisp 1px screen-space dark under-stroke (authentic Photoshop marching ants) */}
                     <path
                       d={selectionSvgD}
                       fill="none"
                       stroke="#000000"
                       strokeWidth={1}
-                      strokeLinejoin="round"
+                      strokeLinejoin="miter"
                       vectorEffect="non-scaling-stroke"
                     />
                     {/* Animated 1px screen-space white marching ants */}
@@ -3882,10 +4561,10 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                 <path
                   ref={liveLassoUnderPathRef}
                   d=""
-                  fill="rgba(56,189,248,0.10)"
+                  fill="none"
                   stroke="#000000"
                   strokeWidth={1}
-                  strokeLinejoin="round"
+                  strokeLinejoin="miter"
                   vectorEffect="non-scaling-stroke"
                 />
                 <path
@@ -4041,9 +4720,10 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
               )}
             </div>
 
-            {/* Group Bounding Box Overlay (inside GPU stage → zero jitter on zoom!) */}
+            {/* Group Selection Outline (move-only when NOT in Ctrl+T Free Transform) */}
             {groupBounds &&
               activeGroupIds.length > 0 &&
+              !transformBoxUi &&
               !isPaintTool &&
               !isPFixBrush &&
               !isSelectionTool &&
@@ -4067,14 +4747,6 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                       borderWidth: 'calc(1.5px * var(--inv-scale, 1))',
                     }}
                   />
-                  {HANDLE_SPECS.map(([dir, pos]) => (
-                    <div
-                      key={`grp-${dir}`}
-                      onPointerDown={(e) => beginGroupResize(e, dir)}
-                      className="pointer-events-auto absolute border border-[#0D0D0F] rounded-[1px]"
-                      style={handleBoxStyle(pos, HANDLE_CURSORS[dir], '#E5A93C', 11)}
-                    />
-                  ))}
                   <div
                     className="absolute left-0 origin-bottom-left px-1.5 py-0.5 bg-[#0D0D0F]/95 border border-[#E5A93C]/70 text-[10px] font-mono-tabular text-[#E5A93C] whitespace-nowrap rounded-[2px]"
                     style={{ top: 0, transform: 'translateY(-100%) scale(var(--inv-scale, 1))' }}
@@ -4084,8 +4756,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                 </div>
               )}
 
-            {/* Secondary Selected Layer Outlines */}
-            {!isPaintTool &&
+            {/* Secondary Selected Layer Outlines (NO handles on single click!) */}
+            {!transformBoxUi &&
+              !isPaintTool &&
               !isPFixBrush &&
               !isSelectionTool &&
               activeGroupIds.length === 0 &&
@@ -4115,8 +4788,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                   />
                 ))}
 
-            {/* Primary Selected Layer Bounding Box & Transform Handles */}
-            {selectedLayer &&
+            {/* Primary Selected Layer Selection Outline (NO resize handles unless Ctrl+T is pressed!) */}
+            {!transformBoxUi &&
+              selectedLayer &&
               activeGroupIds.length === 0 &&
               selectedLayer.visible &&
               selectedLayer.type !== 'background' &&
@@ -4150,20 +4824,11 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                           borderWidth: 'calc(1.5px * var(--inv-scale, 1))',
                         }}
                       />
-                      {!selectedLayer.locked &&
-                        HANDLE_SPECS.map(([dir, pos]) => (
-                          <div
-                            key={`ph-${dir}`}
-                            onPointerDown={(e) => beginPhotoResize(e, selectedLayer, dir)}
-                            className="pointer-events-auto absolute border border-[#0D0D0F] rounded-[1px]"
-                            style={handleBoxStyle(pos, HANDLE_CURSORS[dir], '#7dd3fc', 10)}
-                          />
-                        ))}
                       <div
                         className="absolute left-0 origin-top-left px-1.5 py-0.5 bg-[#0D0D0F]/95 border border-sky-400/70 text-[9px] font-mono-tabular text-sky-300 whitespace-nowrap rounded-[2px]"
                         style={{ top: '100%', transform: 'scale(var(--inv-scale, 1))' }}
                       >
-                        Photo: {selectedLayer.clippedPhoto!.photoName} (box fixed)
+                        Photo: {selectedLayer.clippedPhoto!.photoName} (Ctrl+T to transform)
                       </div>
                     </div>
                   );
@@ -4185,37 +4850,10 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                       className="absolute inset-0"
                       style={{
                         borderStyle: 'solid',
-                        borderColor: tool === 'transform' ? '#38bdf8' : '#E5A93C',
+                        borderColor: '#E5A93C',
                         borderWidth: 'calc(1.5px * var(--inv-scale, 1))',
                       }}
                     />
-
-                    {!selectedLayer.locked && (
-                      <>
-                        <div
-                          className="absolute left-1/2 top-0 origin-bottom flex flex-col items-center"
-                          style={{
-                            transform: 'translate(-50%, -100%) scale(var(--inv-scale, 1))',
-                          }}
-                        >
-                          <div
-                            onPointerDown={(e) => beginRotate(e, selectedLayer)}
-                            className="pointer-events-auto w-3 h-3 rounded-full bg-[#E5A93C] border border-[#0D0D0F] cursor-grab active:cursor-grabbing shadow"
-                          />
-                          <div className="w-px h-3 bg-[#E5A93C]" />
-                        </div>
-
-                        {HANDLE_SPECS.map(([dir, pos]) => (
-                          <div
-                            key={dir}
-                            onPointerDown={(e) => beginResize(e, selectedLayer, dir)}
-                            className="pointer-events-auto absolute border border-[#0D0D0F] rounded-[1px]"
-                            style={handleBoxStyle(pos, HANDLE_CURSORS[dir], '#ffffff', 10)}
-                          />
-                        ))}
-                      </>
-                    )}
-
                     <div
                       className="absolute left-0 origin-top-left px-1.5 py-0.5 bg-[#0D0D0F]/90 border border-[#E5A93C]/50 text-[9px] font-mono-tabular text-[#E5A93C] whitespace-nowrap rounded-[2px]"
                       style={{ top: '100%', transform: 'scale(var(--inv-scale, 1))' }}
@@ -4225,6 +4863,206 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                         : selectedLayer.type === 'clip_box' && selectedLayer.clippedPhoto
                         ? `Box: ${selectedLayer.name} (photo locked)`
                         : selectedLayer.name}
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {/* SINGLE AUTHORITATIVE FreeTransformEngine GIZMO — SHOWN ONLY ON Ctrl+T! */}
+            {tool === 'transform' &&
+              transformBoxUi &&
+              (() => {
+                const tb = transformBoxUi;
+                const q = tb.corners ?? defaultQuadCorners(tb.w, tb.h);
+                const isWarped = !isPerspectiveIdentity(tb.w, tb.h, q);
+                const handlePts = getTransformHandlePoints(tb);
+                const nPt = handlePts[1];
+                const cornerPts: Array<[string, number, number, string, string]> = [
+                  ['ft-rot-nw', q.nw.x, q.nw.y, '-140%', '-140%'],
+                  ['ft-rot-ne', q.ne.x, q.ne.y, '40%', '-140%'],
+                  ['ft-rot-se', q.se.x, q.se.y, '40%', '40%'],
+                  ['ft-rot-sw', q.sw.x, q.sw.y, '-140%', '40%'],
+                ];
+                return (
+                  <div
+                    className="pointer-events-none absolute z-40"
+                    style={{
+                      left: tb.x,
+                      top: tb.y,
+                      width: tb.w,
+                      height: tb.h,
+                      transform: `rotate(${tb.rotation}deg)`,
+                      transformOrigin: 'center center',
+                    }}
+                  >
+                    {/* Inside move hit zone (standard rect or warped bounding hull) */}
+                    <div
+                      onPointerDown={(e) => {
+                        if (!transformSessionRef.current || e.button !== 0) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const pt = toLogical(e.clientX, e.clientY);
+                        startTransformDrag(
+                          transformSessionRef.current,
+                          { mode: 'move' },
+                          pt.x,
+                          pt.y,
+                          sheet.layers
+                        );
+                      }}
+                      className="pointer-events-auto absolute inset-0 cursor-move"
+                      style={
+                        isWarped
+                          ? undefined
+                          : {
+                              backgroundColor: 'rgba(56, 189, 248, 0.04)',
+                              borderStyle: 'solid',
+                              borderColor: '#38bdf8',
+                              borderWidth: 'calc(1.5px * var(--inv-scale, 1))',
+                            }
+                      }
+                    />
+
+                    {/* Live SVG wireframe for Distort / Skew / 3D Perspective Taper */}
+                    {isWarped && (
+                      <svg
+                        className="pointer-events-none absolute inset-0 overflow-visible"
+                        width={tb.w}
+                        height={tb.h}
+                        viewBox={`0 0 ${Math.max(1, tb.w)} ${Math.max(1, tb.h)}`}
+                      >
+                        <polygon
+                          points={`${q.nw.x},${q.nw.y} ${q.ne.x},${q.ne.y} ${q.se.x},${q.se.y} ${q.sw.x},${q.sw.y}`}
+                          fill="rgba(56, 189, 248, 0.06)"
+                          stroke="#38bdf8"
+                          strokeWidth="1.5"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        {/* Diagonal perspective guides */}
+                        <line
+                          x1={q.nw.x}
+                          y1={q.nw.y}
+                          x2={q.se.x}
+                          y2={q.se.y}
+                          stroke="rgba(56, 189, 248, 0.25)"
+                          strokeWidth="1"
+                          strokeDasharray="4 4"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <line
+                          x1={q.ne.x}
+                          y1={q.ne.y}
+                          x2={q.sw.x}
+                          y2={q.sw.y}
+                          stroke="rgba(56, 189, 248, 0.25)"
+                          strokeWidth="1"
+                          strokeDasharray="4 4"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </svg>
+                    )}
+
+                    {/* Top rotation knob tracking N edge midpoint */}
+                    <div
+                      className="absolute origin-bottom flex flex-col items-center"
+                      style={{
+                        left: nPt[1],
+                        top: nPt[2],
+                        transform: 'translate(-50%, -100%) scale(var(--inv-scale, 1))',
+                      }}
+                    >
+                      <div
+                        onPointerDown={(e) => {
+                          if (!transformSessionRef.current || e.button !== 0) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const pt = toLogical(e.clientX, e.clientY);
+                          startTransformDrag(
+                            transformSessionRef.current,
+                            { mode: 'rotate' },
+                            pt.x,
+                            pt.y,
+                            sheet.layers
+                          );
+                        }}
+                        title="Drag to rotate (Shift = 15° snap)"
+                        className="pointer-events-auto w-3 h-3 rounded-full bg-[#38bdf8] border border-[#0D0D0F] cursor-grab active:cursor-grabbing shadow"
+                      />
+                      <div className="w-px h-3 bg-[#38bdf8]" />
+                    </div>
+
+                    {/* Outside-corner rotation hit zones */}
+                    {cornerPts.map(([key, kx, ky, tx, ty]) => (
+                      <div
+                        key={key}
+                        onPointerDown={(e) => {
+                          if (!transformSessionRef.current || e.button !== 0) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const pt = toLogical(e.clientX, e.clientY);
+                          startTransformDrag(
+                            transformSessionRef.current,
+                            { mode: 'rotate' },
+                            pt.x,
+                            pt.y,
+                            sheet.layers
+                          );
+                        }}
+                        title="Drag to rotate (Shift = 15° snap)"
+                        className="pointer-events-auto absolute w-6 h-6 cursor-grab active:cursor-grabbing"
+                        style={{
+                          left: kx,
+                          top: ky,
+                          transform: `translate(${tx}, ${ty}) scale(var(--inv-scale, 1))`,
+                        }}
+                      />
+                    ))}
+
+                    {/* 8 Free Transform Handles (NW, N, NE, E, SE, S, SW, W) */}
+                    {handlePts.map(([dir, hx, hy]) => (
+                      <div
+                        key={`ft-${dir}`}
+                        onPointerDown={(e) => {
+                          if (!transformSessionRef.current || e.button !== 0) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const pt = toLogical(e.clientX, e.clientY);
+                          startTransformDrag(
+                            transformSessionRef.current,
+                            { mode: 'resize', handle: dir },
+                            pt.x,
+                            pt.y,
+                            sheet.layers
+                          );
+                        }}
+                        title="Drag: Lock · Alt: Center · Shift: Free · Ctrl: Distort/Skew · Ctrl+Shift+Alt: Perspective"
+                        className="pointer-events-auto absolute border border-[#0D0D0F] rounded-[1px]"
+                        style={{
+                          left: hx,
+                          top: hy,
+                          width: 10,
+                          height: 10,
+                          backgroundColor: isWarped ? '#38bdf8' : '#ffffff',
+                          cursor: getHandleCursorForDir(dir, tb.rotation),
+                          transform: 'translate(-50%, -50%) scale(var(--inv-scale, 1))',
+                        }}
+                      />
+                    ))}
+
+                    {/* Center Pivot Dot */}
+                    <div
+                      className="pointer-events-none absolute left-1/2 top-1/2 w-2 h-2 rounded-full border border-sky-400 bg-[#0D0D0F]"
+                      style={{ transform: 'translate(-50%, -50%) scale(var(--inv-scale, 1))' }}
+                    />
+
+                    {/* Status Label */}
+                    <div
+                      className="absolute left-0 origin-bottom-left px-1.5 py-0.5 bg-[#0D0D0F]/95 border border-sky-400/70 text-[9.5px] font-mono-tabular text-sky-300 whitespace-nowrap rounded-[2px]"
+                      style={{ top: 0, transform: 'translateY(-100%) scale(var(--inv-scale, 1))' }}
+                    >
+                      {isWarped
+                        ? `Free Transform · Quad Warp · Enter=Apply · Esc=Cancel`
+                        : `Free Transform (${Math.round(tb.w)}×${Math.round(tb.h)} px) · Enter=Apply · Esc=Cancel`}
                     </div>
                   </div>
                 );
@@ -4253,7 +5091,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
 
           {/* Rubylith (\) 50% Red Mask Overlay indicator */}
           {rubylithVisible && (
-            <div className="pointer-events-none fixed inset-0 z-20 bg-rose-500/20 border-2 border-rose-500/40" />
+            <div className="pointer-events-none absolute inset-0 z-20 bg-rose-500/20 border-2 border-rose-500/40" />
           )}
 
           {/* Solo Mask View (Alt+Click Mask Thumbnail) indicator */}
@@ -4267,30 +5105,34 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
             );
           })()}
 
-          {/* Live Transform / Marquee / Brush Size HUD Tooltip */}
-          {transformHud && (
-            <div
-              className="pointer-events-none fixed z-[9998] px-2 py-0.5 rounded bg-[#0d0d0f]/92 border border-white/20 text-[10px] font-mono-tabular text-white shadow-lg"
-              style={{ left: transformHud.x, top: transformHud.y }}
-            >
-              {transformHud.text}
-            </div>
-          )}
-          {brushHud && (
-            <div
-              className="pointer-events-none fixed z-[9998] -translate-x-1/2 -translate-y-1/2 rounded-full border border-rose-500 bg-rose-500/30 flex items-center justify-center"
-              style={{
-                left: brushHud.x,
-                top: brushHud.y,
-                width: Math.max(8, brushHud.size * viewRef.current.scale),
-                height: Math.max(8, brushHud.size * viewRef.current.scale),
-              }}
-            >
-              <span className="px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono-tabular text-white whitespace-nowrap">
-                {brushHud.size}px · {brushHud.hardness}%
-              </span>
-            </div>
-          )}
+          {/* Live Transform / Marquee / Brush Size HUD Tooltip (portaled to body so contain:strict never offsets it) */}
+          {transformHud &&
+            createPortal(
+              <div
+                className="pointer-events-none fixed z-[99992] px-2 py-0.5 rounded bg-[#0d0d0f]/92 border border-white/20 text-[10px] font-mono-tabular text-white shadow-lg"
+                style={{ left: transformHud.x, top: transformHud.y }}
+              >
+                {transformHud.text}
+              </div>,
+              document.body
+            )}
+          {brushHud &&
+            createPortal(
+              <div
+                className="pointer-events-none fixed z-[99992] -translate-x-1/2 -translate-y-1/2 rounded-full border border-rose-500 bg-rose-500/30 flex items-center justify-center"
+                style={{
+                  left: brushHud.x,
+                  top: brushHud.y,
+                  width: Math.max(8, brushHud.size * viewRef.current.scale),
+                  height: Math.max(8, brushHud.size * viewRef.current.scale),
+                }}
+              >
+                <span className="px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono-tabular text-white whitespace-nowrap">
+                  {brushHud.size}px · {brushHud.hardness}%
+                </span>
+              </div>,
+              document.body
+            )}
 
           {/* Active Lasso / Patch hint badge */}
           {isSelectionTool && (
@@ -4312,21 +5154,23 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
             </div>
           )}
 
-          {/* Alt Eyedropper live color swatch feedback */}
-          {pickedSwatch && (
-            <div
-              className="pointer-events-none fixed z-50 flex items-center gap-1.5 px-2 py-1 rounded bg-[#0D0D0F]/95 border border-white/20 shadow-xl"
-              style={{ left: pickedSwatch.x + 14, top: pickedSwatch.y - 28 }}
-            >
-              <span
-                className="w-3.5 h-3.5 rounded-sm border border-white/30"
-                style={{ backgroundColor: pickedSwatch.hex }}
-              />
-              <span className="text-[10px] font-mono-tabular text-zinc-100 uppercase">
-                {pickedSwatch.hex}
-              </span>
-            </div>
-          )}
+          {/* Alt Eyedropper live color swatch feedback (portaled to body for exact cursor alignment) */}
+          {pickedSwatch &&
+            createPortal(
+              <div
+                className="pointer-events-none fixed z-[99992] flex items-center gap-1.5 px-2 py-1 rounded bg-[#0D0D0F]/95 border border-white/20 shadow-xl"
+                style={{ left: pickedSwatch.x + 14, top: pickedSwatch.y - 28 }}
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-sm border border-white/30"
+                  style={{ backgroundColor: pickedSwatch.hex }}
+                />
+                <span className="text-[10px] font-mono-tabular text-zinc-100 uppercase">
+                  {pickedSwatch.hex}
+                </span>
+              </div>,
+              document.body
+            )}
 
           {/* Inner Photo Pan/Zoom Floating HUD */}
           {cropLayer && (cropLayer.clippedPhoto || (cropLayer.type === 'image' && cropLayer.imageSrc)) && (() => {
@@ -4451,271 +5295,367 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
             );
           })()}
 
-          {/* Live Circular Brush / Eraser Cursor */}
-          {isPaintTool && !isSpaceHeld && !isAltHeld && (
-            <div
-              ref={brushCursorRef}
-              className="pointer-events-none fixed left-0 top-0 z-50 rounded-full flex items-center justify-center"
-              style={{
-                width: Math.max(6, brushSettings.size * viewRef.current.scale),
-                height: Math.max(6, brushSettings.size * viewRef.current.scale),
-                border:
-                  tool === 'eraser'
-                    ? '1.5px dashed rgba(255,255,255,0.95)'
-                    : '1px solid rgba(255,255,255,0.95)',
-                boxShadow: '0 0 0 1px rgba(0,0,0,0.85), inset 0 0 0 1px rgba(0,0,0,0.4)',
-                opacity: 0,
-                willChange: 'transform',
-              }}
-            >
-              {(brushSettings.hardness < 96 || brushSettings.feather > 5) && (
+          {/* Live Circular Brush / Eraser Cursor (portaled to body so contain:strict NEVER shifts cursor!) */}
+          {isPaintTool &&
+            !isSpaceHeld &&
+            !isAltHeld &&
+            createPortal(
+              <div
+                ref={brushCursorRef}
+                className="pointer-events-none fixed left-0 top-0 z-[99990] rounded-full flex items-center justify-center"
+                style={{
+                  width: Math.max(8, brushSettings.size * viewRef.current.scale),
+                  height: Math.max(8, brushSettings.size * viewRef.current.scale),
+                  backgroundColor:
+                    tool === 'spot_heal' ? 'rgba(255,255,255,0.12)' : 'transparent',
+                  border:
+                    tool === 'eraser'
+                      ? '1.5px dashed rgba(255,255,255,0.95)'
+                      : '1px solid rgba(255,255,255,0.95)',
+                  mixBlendMode: tool === 'spot_heal' ? 'difference' : 'normal',
+                  boxShadow:
+                    tool === 'spot_heal'
+                      ? '0 0 0 1px rgba(0,0,0,0.45)'
+                      : '0 0 0 1px rgba(0,0,0,0.85), inset 0 0 0 1px rgba(0,0,0,0.4)',
+                  opacity: 0,
+                  willChange: 'transform',
+                }}
+              >
+                {(brushSettings.hardness < 96 || brushSettings.feather > 5) && (
+                  <div
+                    className="rounded-full border border-dashed border-white/55"
+                    style={{
+                      width: `${Math.max(
+                        10,
+                        Math.round((brushSettings.hardness / 100) * (1 - brushSettings.feather / 135) * 100)
+                      )}%`,
+                      height: `${Math.max(
+                        10,
+                        Math.round((brushSettings.hardness / 100) * (1 - brushSettings.feather / 135) * 100)
+                      )}%`,
+                    }}
+                  />
+                )}
+              </div>,
+              document.body
+            )}
+
+          {/* P-Fix Interactive Heal / Patch / BG Brush Cursor (portaled to body for exact 1:1 cursor tracking) */}
+          {isPFixBrush &&
+            !isSpaceHeld &&
+            !isAltHeld &&
+            createPortal(
+              <div
+                ref={pfixCursorRef}
+                className="pointer-events-none fixed left-0 top-0 z-[99990] rounded-full flex items-center justify-center"
+                style={{
+                  width: Math.max(10, pfixBrushSize * viewRef.current.scale),
+                  height: Math.max(10, pfixBrushSize * viewRef.current.scale),
+                  border:
+                    pfixInteractiveTool === 'bg_erase'
+                      ? '1.5px solid rgba(244,63,94,0.95)'
+                      : pfixInteractiveTool === 'bg_restore'
+                      ? '1.5px solid rgba(16,185,129,0.95)'
+                      : '1.5px solid rgba(229,169,60,0.95)',
+                  boxShadow: '0 0 0 1px rgba(0,0,0,0.85)',
+                  opacity: 0,
+                  willChange: 'transform',
+                }}
+              >
                 <div
-                  className="rounded-full border border-dashed border-white/55"
+                  className="rounded-full border border-dashed border-white/60"
                   style={{
-                    width: `${Math.max(
-                      10,
-                      Math.round((brushSettings.hardness / 100) * (1 - brushSettings.feather / 135) * 100)
-                    )}%`,
-                    height: `${Math.max(
-                      10,
-                      Math.round((brushSettings.hardness / 100) * (1 - brushSettings.feather / 135) * 100)
-                    )}%`,
+                    width: `${Math.max(15, 100 - Math.round(pfixBrushFeather * 0.7))}%`,
+                    height: `${Math.max(15, 100 - Math.round(pfixBrushFeather * 0.7))}%`,
                   }}
                 />
-              )}
-            </div>
-          )}
-
-          {/* P-Fix Interactive Heal / Patch / BG Brush Cursor */}
-          {isPFixBrush && !isSpaceHeld && !isAltHeld && (
-            <div
-              ref={pfixCursorRef}
-              className="pointer-events-none fixed left-0 top-0 z-50 rounded-full flex items-center justify-center"
-              style={{
-                width: Math.max(10, pfixBrushSize * viewRef.current.scale),
-                height: Math.max(10, pfixBrushSize * viewRef.current.scale),
-                border:
-                  pfixInteractiveTool === 'bg_erase'
-                    ? '1.5px solid rgba(244,63,94,0.95)'
-                    : pfixInteractiveTool === 'bg_restore'
-                    ? '1.5px solid rgba(16,185,129,0.95)'
-                    : '1.5px solid rgba(229,169,60,0.95)',
-                boxShadow: '0 0 0 1px rgba(0,0,0,0.85)',
-                opacity: 0,
-                willChange: 'transform',
-              }}
-            >
+              </div>,
+              document.body
+            )}
+          {/* Complete 8-Item Photoshop Right-Click Selection Context Menu (portaled to body for exact cursor spawn!) */}
+          {selectionMenu &&
+            selectionPath &&
+            selectionPath.length >= 3 &&
+            createPortal(
               <div
-                className="rounded-full border border-dashed border-white/60"
+                onPointerDown={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+                className="fixed z-[99995] min-w-[224px] py-1 rounded-md bg-[#18181c]/98 border border-white/15 shadow-[0_14px_38px_rgba(0,0,0,0.75)] backdrop-blur-md text-[11px] text-zinc-100 select-none"
                 style={{
-                  width: `${Math.max(15, 100 - Math.round(pfixBrushFeather * 0.7))}%`,
-                  height: `${Math.max(15, 100 - Math.round(pfixBrushFeather * 0.7))}%`,
+                  position: 'fixed',
+                  left: Math.max(8, Math.min(selectionMenu.x, window.innerWidth - 236)),
+                  top: Math.max(8, Math.min(selectionMenu.y, window.innerHeight - 280)),
                 }}
-              />
-            </div>
-          )}
-          {/* Complete 8-Item Photoshop Right-Click Selection Context Menu */}
-          {selectionMenu && selectionPath && selectionPath.length >= 3 && (
-            <div
-              onPointerDown={(e) => e.stopPropagation()}
-              onContextMenu={(e) => e.preventDefault()}
-              className="fixed z-[9990] min-w-[224px] py-1 rounded-md bg-[#18181c]/98 border border-white/15 shadow-[0_14px_38px_rgba(0,0,0,0.75)] backdrop-blur-md text-[11px] text-zinc-100 select-none"
-              style={{
-                left: Math.min(selectionMenu.x, Math.max(8, window.innerWidth - 236)),
-                top: Math.min(selectionMenu.y, Math.max(8, window.innerHeight - 280)),
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onChangeSelectionFeather?.(0);
-                  onChangeSelectionPath?.(null);
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
               >
-                <span>Deselect</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+D</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onInvertSelection?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Select Inverse</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+Shift+I</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  setFeatherModal({
-                    open: true,
-                    value: String(selectionFeather > 0 ? selectionFeather : 15),
-                  });
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Feather…</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Shift+F6</span>
-              </button>
-              <div className="my-1 border-t border-white/10" />
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onLayerViaCopy?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Layer via Copy</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+J</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onLayerViaCut?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Layer via Cut</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+Shift+J</span>
-              </button>
-              <div className="my-1 border-t border-white/10" />
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  if (onOpenFillDialog) onOpenFillDialog();
-                  else onFillSelection?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Fill…</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Shift+F5</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onOpenStrokeDialog?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Stroke…</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70"></span>
-              </button>
-              <div className="my-1 border-t border-white/10" />
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectionMenu(null);
-                  onEnterFreeTransform?.();
-                }}
-                className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
-              >
-                <span>Free Transform</span>
-                <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+T</span>
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onChangeSelectionFeather?.(0);
+                    onChangeSelectionPath?.(null);
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Deselect</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+D</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onInvertSelection?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Select Inverse</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+Shift+I</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    setFeatherModal({
+                      open: true,
+                      value: String(selectionFeather > 0 ? selectionFeather : 15),
+                    });
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Feather…</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Shift+F6</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onLayerViaCopy?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Layer via Copy</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+J</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onLayerViaCut?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Layer via Cut</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+Shift+J</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    if (onOpenFillDialog) onOpenFillDialog();
+                    else onFillSelection?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Fill…</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Shift+F5</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onOpenStrokeDialog?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Stroke…</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70"></span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectionMenu(null);
+                    onEnterFreeTransform?.();
+                  }}
+                  className="w-full px-3 py-1.5 flex items-center justify-between gap-4 hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-left"
+                >
+                  <span>Free Transform</span>
+                  <span className="text-[9.5px] font-mono-tabular opacity-70">Ctrl+T</span>
+                </button>
+              </div>,
+              document.body
+            )}
 
-          {/* Photoshop-style Feather Selection Dialog */}
-          {featherModal.open && (
-            <div
-              onPointerDown={(e) => {
-                if (e.target === e.currentTarget) {
-                  setFeatherModal((m) => ({ ...m, open: false }));
-                }
-              }}
-              className="fixed inset-0 z-[9995] bg-black/50 flex items-center justify-center p-4"
-            >
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const parsed = Number(featherModal.value);
-                  const clamped = Number.isFinite(parsed)
-                    ? Math.max(0, Math.min(250, Math.round(parsed)))
-                    : 0;
-                  onChangeSelectionFeather?.(clamped);
-                  setFeatherModal((m) => ({ ...m, open: false }));
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.stopPropagation();
+          {/* Photoshop-style Feather Selection Dialog (portaled to body) */}
+          {featherModal.open &&
+            createPortal(
+              <div
+                onPointerDown={(e) => {
+                  if (e.target === e.currentTarget) {
                     setFeatherModal((m) => ({ ...m, open: false }));
                   }
                 }}
-                className="w-[290px] rounded-lg bg-[#1a1a1f] border border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.85)] overflow-hidden text-zinc-100"
+                className="fixed inset-0 z-[99996] bg-black/50 flex items-center justify-center p-4"
               >
-                <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between">
-                  <span className="text-xs font-semibold tracking-wide">Feather Selection</span>
-                  <button
-                    type="button"
-                    onClick={() => setFeatherModal((m) => ({ ...m, open: false }))}
-                    className="text-zinc-400 hover:text-white text-sm leading-none px-1"
-                    aria-label="Close feather dialog"
-                  >
-                    ×
-                  </button>
-                </div>
-                <div className="px-3.5 py-3.5 flex flex-col gap-3">
-                  <label className="flex items-center justify-between gap-3 text-[11px] text-zinc-300">
-                    <span>Feather Radius:</span>
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="number"
-                        min={0}
-                        max={250}
-                        step={1}
-                        autoFocus
-                        onFocus={(e) => e.currentTarget.select()}
-                        value={featherModal.value}
-                        onChange={(e) =>
-                          setFeatherModal((m) => ({ ...m, value: e.target.value }))
-                        }
-                        className="w-[74px] px-2 py-1 rounded bg-[#0e0e12] border border-white/15 text-right font-mono-tabular text-xs text-white focus:outline-none focus:border-sky-400"
-                      />
-                      <span className="text-[10.5px] text-zinc-400">pixels</span>
-                    </div>
-                  </label>
-                  <input
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={Math.max(0, Math.min(100, Number(featherModal.value) || 0))}
-                    onChange={(e) =>
-                      setFeatherModal((m) => ({ ...m, value: e.target.value }))
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const parsed = Number(featherModal.value);
+                    const clamped = Number.isFinite(parsed)
+                      ? Math.max(0, Math.min(250, Math.round(parsed)))
+                      : 0;
+                    onChangeSelectionFeather?.(clamped);
+                    setFeatherModal((m) => ({ ...m, open: false }));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      setFeatherModal((m) => ({ ...m, open: false }));
                     }
-                    className="w-full accent-sky-400 cursor-pointer"
-                  />
-                  <p className="text-[10px] text-zinc-400 leading-snug">
-                    Softens the selection edge for foreground fill (Alt+Backspace) and Patch heal transfers. Set to 0 for a sharp edge.
-                  </p>
+                  }}
+                  className="w-[290px] rounded-lg bg-[#1a1a1f] border border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.85)] overflow-hidden text-zinc-100"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-xs font-semibold tracking-wide">Feather Selection</span>
+                    <button
+                      type="button"
+                      onClick={() => setFeatherModal((m) => ({ ...m, open: false }))}
+                      className="text-zinc-400 hover:text-white text-sm leading-none px-1"
+                      aria-label="Close feather dialog"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="px-3.5 py-3.5 flex flex-col gap-3">
+                    <label className="flex items-center justify-between gap-3 text-[11px] text-zinc-300">
+                      <span>Feather Radius:</span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={250}
+                          step={1}
+                          autoFocus
+                          onFocus={(e) => e.currentTarget.select()}
+                          value={featherModal.value}
+                          onChange={(e) =>
+                            setFeatherModal((m) => ({ ...m, value: e.target.value }))
+                          }
+                          className="w-[74px] px-2 py-1 rounded bg-[#0e0e12] border border-white/15 text-right font-mono-tabular text-xs text-white focus:outline-none focus:border-sky-400"
+                        />
+                        <span className="text-[10.5px] text-zinc-400">pixels</span>
+                      </div>
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={Math.max(0, Math.min(100, Number(featherModal.value) || 0))}
+                      onChange={(e) =>
+                        setFeatherModal((m) => ({ ...m, value: e.target.value }))
+                      }
+                      className="w-full accent-sky-400 cursor-pointer"
+                    />
+                    <p className="text-[10px] text-zinc-400 leading-snug">
+                      Softens the selection edge for foreground fill (Alt+Backspace) and Patch heal transfers. Set to 0 for a sharp edge.
+                    </p>
+                  </div>
+                  <div className="px-3.5 py-2.5 border-t border-white/10 bg-[#141418] flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setFeatherModal((m) => ({ ...m, open: false }))}
+                      className="px-3 py-1 rounded text-[11px] font-medium bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 transition-colors"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="px-3.5 py-1 rounded text-[11px] font-semibold bg-sky-500 hover:bg-sky-400 text-[#09090b] transition-colors"
+                    >
+                      OK
+                    </button>
+                  </div>
+                </form>
+              </div>,
+              document.body
+            )}
+          {rubberBandUi &&
+            createPortal(
+              <div
+                className="fixed pointer-events-none z-[9990]"
+                style={{
+                  left: rubberBandUi.left,
+                  top: rubberBandUi.top,
+                  width: Math.max(1, rubberBandUi.width),
+                  height: Math.max(1, rubberBandUi.height),
+                  backgroundColor: 'rgba(0, 140, 255, 0.12)',
+                  border: '1px solid #3897F0',
+                }}
+              />,
+              document.body
+            )}
+          {smartObjectGuardLayerId &&
+            createPortal(
+              <div
+                className="fixed inset-0 z-[99999] bg-black/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+                onPointerDown={(e) => {
+                  if (e.target === e.currentTarget) setSmartObjectGuardLayerId(null);
+                }}
+              >
+                <div className="w-[340px] rounded-md bg-[#1e1e22] border border-white/15 shadow-2xl overflow-hidden text-zinc-100">
+                  <div className="px-3.5 py-2.5 border-b border-white/10 bg-[#141418] flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-[12px] font-semibold">
+                      <Box className="w-3.5 h-3.5 text-sky-400" />
+                      Smart Object Protected
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSmartObjectGuardLayerId(null)}
+                      className="text-zinc-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="px-3.5 py-3 text-[11.5px] text-zinc-300 leading-relaxed">
+                    This Smart Object cannot be painted or healed directly without losing non-destructive fidelity. Edit its contents inside a <span className="text-sky-300 font-medium">.psb</span> tab or rasterize it to a normal layer.
+                  </div>
+                  <div className="px-3.5 py-2.5 border-t border-white/10 bg-[#141418] flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSmartObjectGuardLayerId(null)}
+                      className="px-2.5 py-1 rounded text-[11px] bg-white/5 hover:bg-white/10 text-zinc-300 border border-white/10"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetId = smartObjectGuardLayerId;
+                        setSmartObjectGuardLayerId(null);
+                        onRasterizeSmartObject?.(targetId);
+                      }}
+                      className="px-2.5 py-1 rounded text-[11px] bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40"
+                    >
+                      Rasterize Layer
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetId = smartObjectGuardLayerId;
+                        setSmartObjectGuardLayerId(null);
+                        onEditSmartObjectContents?.(targetId);
+                      }}
+                      className="px-3 py-1 rounded text-[11px] font-semibold bg-sky-500 hover:bg-sky-400 text-[#09090b]"
+                    >
+                      Edit Contents (.psb)
+                    </button>
+                  </div>
                 </div>
-                <div className="px-3.5 py-2.5 border-t border-white/10 bg-[#141418] flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setFeatherModal((m) => ({ ...m, open: false }))}
-                    className="px-3 py-1 rounded text-[11px] font-medium bg-white/5 hover:bg-white/10 text-zinc-200 border border-white/10 transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-3.5 py-1 rounded text-[11px] font-semibold bg-sky-500 hover:bg-sky-400 text-[#09090b] transition-colors"
-                  >
-                    OK
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
+              </div>,
+              document.body
+            )}
         </div>
       </div>
     </div>

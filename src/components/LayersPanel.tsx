@@ -41,9 +41,12 @@ interface LayersPanelProps {
   layers: AlbumLayer[]; // bottom-to-top order
   selectedLayerIds: string[];
   selectedClipTarget: 'slot' | 'photo';
+  activeEditTarget?: 'layer' | 'mask';
   soloMaskLayerId?: string | null;
+  liveMaskThumbs?: Record<string, string>;
   onSelectLayer: (id: string, mode: 'single' | 'toggle' | 'range') => void;
   onSelectClipPhoto: (slotId: string) => void;
+  onSelectEditTarget?: (layerId: string, target: 'layer' | 'mask') => void;
   onSelectMaskTarget?: (layerId: string, target: 'slot' | 'photo') => void;
   onToggleSoloMask?: (layerId: string) => void;
   onOpenLayerContextMenu: (x: number, y: number, layerId: string) => void;
@@ -54,6 +57,10 @@ interface LayersPanelProps {
   onUpdateColorOverlay: (patch: Partial<LayerColorOverlay>, commitHistory?: boolean) => void;
   onCommitHistory: () => void;
   onReorderLayer: (sourceId: string, targetId: string) => void;
+  onReorderTree?: (
+    drag: { kind: 'layer'; id: string } | { kind: 'group'; groupKey: string },
+    drop: { kind: 'layer'; id: string; position: 'above' | 'below' } | { kind: 'group'; groupKey: string; position: 'above' | 'below' | 'inside' }
+  ) => void;
   onSetLayersLabelColor?: (layerIds: string[], color: LayerLabelColor) => void;
   onDropPhotoOnSlot?: (slotId: string, photoId: string) => void;
   activeGroupKey?: string | null;
@@ -78,6 +85,7 @@ const ADJUSTMENT_MENU: Array<{ kind: AdjustmentType; label: string }> = [
   { kind: 'levels', label: 'Levels…' },
   { kind: 'curves', label: 'Curves…' },
   { kind: 'exposure', label: 'Exposure…' },
+  { kind: 'vibrance', label: 'Vibrance…' },
   { kind: 'hue-saturation', label: 'Hue/Saturation…' },
   { kind: 'color-balance', label: 'Color Balance…' },
   { kind: 'black-white', label: 'Black & White…' },
@@ -137,9 +145,12 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
   layers,
   selectedLayerIds,
   selectedClipTarget,
+  activeEditTarget = 'layer',
   soloMaskLayerId = null,
+  liveMaskThumbs,
   onSelectLayer,
   onSelectClipPhoto,
+  onSelectEditTarget,
   onSelectMaskTarget,
   onToggleSoloMask,
   onOpenLayerContextMenu,
@@ -150,6 +161,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
   onUpdateColorOverlay,
   onCommitHistory,
   onReorderLayer,
+  onReorderTree,
   onSetLayersLabelColor,
   onDropPhotoOnSlot,
   activeGroupKey = null,
@@ -169,7 +181,13 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [dragLayerId, setDragLayerId] = useState<string | null>(null);
+  const [dragGroupKey, setDragGroupKey] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<{
+    kind: 'layer' | 'group';
+    key: string;
+    position: 'above' | 'below' | 'inside';
+  } | null>(null);
   const [photoDragOverSlotId, setPhotoDragOverSlotId] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [activeTab, setActiveTab] = useState<'layers' | 'attributes'>('layers');
@@ -527,11 +545,11 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
   return (
     <div className="flex flex-col flex-1 min-h-0 bg-[#18181B]">
       {/* Header Tabs */}
-      <div className="h-8 shrink-0 flex items-center justify-between px-1.5 border-b border-white/8 bg-[#141417]">
+      <div className="h-[26px] shrink-0 flex items-center justify-between px-1.5 border-b border-white/8 bg-[#141417]">
         <div className="flex items-center h-full gap-0.5">
           <button
             onClick={() => setActiveTab('layers')}
-            className={`h-full px-2.5 flex items-center gap-1.5 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
+            className={`h-full px-2 flex items-center gap-1 text-[11px] font-semibold border-b-2 transition-colors whitespace-nowrap ${
               activeTab === 'layers'
                 ? 'border-[#E5A93C] text-white'
                 : 'border-transparent text-zinc-400 hover:text-zinc-200'
@@ -791,15 +809,15 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
       ) : (
         <>
           {/* Top Photoshop Controls: Grouped Blend Mode (with Live Hover Preview), Opacity, Fill, 4 Lock Toggles */}
-          <div className="px-2 py-2 bg-[#141416] border-b border-white/8 space-y-1.5 shrink-0">
-            <div className="flex items-center gap-1.5 min-w-0 relative">
+          <div className="px-1.5 py-1 bg-[#141416] border-b border-white/8 space-y-1 shrink-0">
+            <div className="h-[24px] flex items-center gap-1.5 min-w-0 relative">
               {/* Custom Grouped Blend Mode Dropdown with live canvas preview */}
               <div className="relative flex-1 min-w-0">
                 <button
                   type="button"
                   disabled={!primaryLayer}
                   onClick={() => setBlendMenuOpen((v) => !v)}
-                  className="w-full flex items-center justify-between gap-1 bg-[#222227] text-zinc-200 text-[10.5px] px-2 py-1 rounded border border-white/10 hover:border-[#E5A93C]/60 disabled:opacity-40"
+                  className="w-full h-[22px] flex items-center justify-between gap-1 bg-[#222227] text-zinc-200 text-[10.5px] px-1.5 rounded border border-white/10 hover:border-[#E5A93C]/60 disabled:opacity-40"
                 >
                   <span className="truncate">
                     {getBlendModeLabel(primaryLayer?.blendMode || 'normal')}
@@ -876,7 +894,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
             </div>
 
             {/* Lock Toggles + Fill Slider */}
-            <div className="flex items-center justify-between gap-1.5">
+            <div className="h-[22px] flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-0.5">
                 <span className="text-[9px] text-zinc-500 mr-0.5">Lock:</span>
                 <button
@@ -965,13 +983,92 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                 const isGroupSelected = activeGroupKey === row.groupKey;
                 const grpColorDef = getLabelColorDef(row.labelColor);
                 const hasGrpColor = grpColorDef.id !== 'none';
+                const grpDropPos =
+                  dropIndicator?.kind === 'group' && dropIndicator.key === row.groupKey
+                    ? dropIndicator.position
+                    : null;
                 return (
                   <div
                     key={`grp-${row.groupKey}`}
+                    draggable
+                    onDragStart={(e) => {
+                      e.stopPropagation();
+                      setDragGroupKey(row.groupKey);
+                      setDragLayerId(null);
+                      e.dataTransfer.effectAllowed = 'move';
+                      e.dataTransfer.setData('application/x-rapid-group', row.groupKey);
+                    }}
+                    onDragOver={(e) => {
+                      if (!dragLayerId && !dragGroupKey) return;
+                      // Prevent dropping a parent group inside itself or any descendant child group!
+                      if (
+                        dragGroupKey &&
+                        (row.groupKey === dragGroupKey ||
+                          row.groupKey.startsWith(`${dragGroupKey}/`))
+                      ) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+                      const pos: 'above' | 'below' | 'inside' =
+                        relY < 0.25 ? 'above' : relY > 0.75 ? 'below' : 'inside';
+                      setDropIndicator({ kind: 'group', key: row.groupKey, position: pos });
+                      setDragOverId(null);
+                    }}
+                    onDragLeave={() => {
+                      if (dropIndicator?.kind === 'group' && dropIndicator.key === row.groupKey) {
+                        setDropIndicator(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const pos =
+                        dropIndicator?.kind === 'group' && dropIndicator.key === row.groupKey
+                          ? dropIndicator.position
+                          : 'inside';
+                      if (
+                        dragGroupKey &&
+                        row.groupKey !== dragGroupKey &&
+                        !row.groupKey.startsWith(`${dragGroupKey}/`)
+                      ) {
+                        onReorderTree?.(
+                          { kind: 'group', groupKey: dragGroupKey },
+                          { kind: 'group', groupKey: row.groupKey, position: pos }
+                        );
+                      } else if (dragLayerId) {
+                        if (onReorderTree) {
+                          onReorderTree(
+                            { kind: 'layer', id: dragLayerId },
+                            { kind: 'group', groupKey: row.groupKey, position: pos }
+                          );
+                        } else if (row.layerIds[0]) {
+                          onReorderLayer(dragLayerId, row.layerIds[0]);
+                        }
+                      }
+                      setDragGroupKey(null);
+                      setDragLayerId(null);
+                      setDragOverId(null);
+                      setDropIndicator(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragGroupKey(null);
+                      setDragLayerId(null);
+                      setDragOverId(null);
+                      setDropIndicator(null);
+                    }}
                     className={`flex items-stretch pr-2 text-[11px] cursor-pointer select-none transition-colors ${
                       isGroupSelected
                         ? 'bg-[#E5A93C]/22 text-white ring-1 ring-inset ring-[#E5A93C]/60'
                         : 'bg-[#1d1d22] hover:bg-[#23232a] text-zinc-200'
+                    } ${grpDropPos === 'above' ? 'border-t-2 border-t-sky-400' : ''} ${
+                      grpDropPos === 'below' ? 'border-b-2 border-b-sky-400' : ''
+                    } ${
+                      grpDropPos === 'inside'
+                        ? 'ring-2 ring-inset ring-sky-400 bg-sky-500/18'
+                        : ''
                     }`}
                     onClick={() => {
                       if (onSelectGroup) {
@@ -1166,6 +1263,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                     draggable={layer.type !== 'background' && !layer.lockFlags?.all}
                     onDragStart={(e) => {
                       setDragLayerId(layer.id);
+                      setDragGroupKey(null);
                       e.dataTransfer.effectAllowed = 'move';
                       e.dataTransfer.setData('text/plain', layer.id);
                     }}
@@ -1178,12 +1276,19 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                         setPhotoDragOverSlotId(layer.id);
                         return;
                       }
-                      if (!dragLayerId || layer.type === 'background') return;
+                      if ((!dragLayerId && !dragGroupKey) || layer.type === 'background') return;
                       e.preventDefault();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos: 'above' | 'below' =
+                        e.clientY - rect.top < rect.height / 2 ? 'above' : 'below';
+                      setDropIndicator({ kind: 'layer', key: layer.id, position: pos });
                       setDragOverId(layer.id);
                     }}
                     onDragLeave={() => {
                       if (dragOverId === layer.id) setDragOverId(null);
+                      if (dropIndicator?.kind === 'layer' && dropIndicator.key === layer.id) {
+                        setDropIndicator(null);
+                      }
                       if (photoDragOverSlotId === layer.id) setPhotoDragOverSlotId(null);
                     }}
                     onDrop={(e) => {
@@ -1198,19 +1303,41 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                         onDropPhotoOnSlot(layer.id, photoId);
                         setPhotoDragOverSlotId(null);
                         setDragLayerId(null);
+                        setDragGroupKey(null);
                         setDragOverId(null);
+                        setDropIndicator(null);
                         return;
                       }
-                      if (dragLayerId && dragLayerId !== layer.id && layer.type !== 'background') {
-                        onReorderLayer(dragLayerId, layer.id);
+                      const pos: 'above' | 'below' =
+                        dropIndicator?.kind === 'layer' && dropIndicator.key === layer.id && dropIndicator.position === 'below'
+                          ? 'below'
+                          : 'above';
+                      if (dragGroupKey && layer.type !== 'background') {
+                        onReorderTree?.(
+                          { kind: 'group', groupKey: dragGroupKey },
+                          { kind: 'layer', id: layer.id, position: pos }
+                        );
+                      } else if (dragLayerId && dragLayerId !== layer.id && layer.type !== 'background') {
+                        if (onReorderTree) {
+                          onReorderTree(
+                            { kind: 'layer', id: dragLayerId },
+                            { kind: 'layer', id: layer.id, position: pos }
+                          );
+                        } else {
+                          onReorderLayer(dragLayerId, layer.id);
+                        }
                       }
                       setDragLayerId(null);
+                      setDragGroupKey(null);
                       setDragOverId(null);
+                      setDropIndicator(null);
                       setPhotoDragOverSlotId(null);
                     }}
                     onDragEnd={() => {
                       setDragLayerId(null);
+                      setDragGroupKey(null);
                       setDragOverId(null);
+                      setDropIndicator(null);
                       setPhotoDragOverSlotId(null);
                     }}
                     onClick={(e) => {
@@ -1234,7 +1361,15 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                       isBoxSelected
                         ? 'bg-[#E5A93C]/22 text-white'
                         : 'text-zinc-300 hover:bg-white/[0.05]'
-                    } ${isDragOver ? 'border-t-2 border-t-[#E5A93C]' : ''} ${
+                    } ${
+                      dropIndicator?.kind === 'layer' && dropIndicator.key === layer.id && dropIndicator.position === 'above'
+                        ? 'border-t-2 border-t-sky-400'
+                        : dropIndicator?.kind === 'layer' && dropIndicator.key === layer.id && dropIndicator.position === 'below'
+                        ? 'border-b-2 border-b-sky-400'
+                        : isDragOver
+                        ? 'border-t-2 border-t-sky-400'
+                        : ''
+                    } ${
                       isPhotoDropTarget ? 'ring-1 ring-inset ring-[#E5A93C] bg-[#E5A93C]/18' : ''
                     }`}
                   >
@@ -1276,7 +1411,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                     </button>
 
                     <div
-                      className="flex items-center gap-1 flex-1 min-w-0 py-1.5"
+                      className="flex items-center gap-1 flex-1 min-w-0 h-[34px] py-0.5"
                       style={{
                         paddingLeft: 4 + depth * 14,
                         boxShadow: hasLabelColor ? `inset 3px 0 0 ${colorDef.swatch}` : undefined,
@@ -1294,7 +1429,21 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                         <CornerDownRight className="w-3 h-3 text-[#E5A93C] shrink-0" />
                       )}
 
-                      {getLayerThumb(layer)}
+                      <div
+                        onClick={(e) => {
+                          if (onSelectEditTarget && layer.type !== 'background') {
+                            e.stopPropagation();
+                            onSelectEditTarget(layer.id, 'layer');
+                          }
+                        }}
+                        className={`shrink-0 rounded-[2px] ${
+                          isBoxSelected && (!layer.hasLayerMask || activeEditTarget === 'layer')
+                            ? 'ring-1 ring-white ring-offset-1 ring-offset-black'
+                            : ''
+                        }`}
+                      >
+                        {getLayerThumb(layer)}
+                      </div>
 
                       {/* Chain link icon + Layer Mask Thumbnail */}
                       {layer.hasLayerMask && (
@@ -1311,7 +1460,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                             }}
                             title={maskLinked ? 'Mask Linked (click to unlink)' : 'Mask Unlinked'}
                             className={`p-0.5 shrink-0 ${
-                              maskLinked ? 'text-zinc-400 hover:text-white' : 'text-zinc-600'
+                              maskLinked ? 'text-zinc-300 hover:text-white' : 'text-zinc-600'
                             }`}
                           >
                             {maskLinked ? (
@@ -1342,7 +1491,7 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                             }}
                             title="Click: Focus Mask · Alt+Click: Solo View · Shift+Click: Disable/Enable · Right-click: Mask Menu"
                             className={`relative w-5 h-5 rounded-[2px] border shrink-0 overflow-hidden cursor-pointer ${
-                              isBoxSelected || isSolo
+                              (isBoxSelected && activeEditTarget === 'mask') || isSolo
                                 ? 'ring-1 ring-white ring-offset-1 ring-offset-black'
                                 : ''
                             } ${
@@ -1351,9 +1500,9 @@ const LayersPanelInner: React.FC<LayersPanelProps> = ({
                                 : 'bg-white border-sky-400'
                             }`}
                           >
-                            {layer.layerMaskSrc && (
+                            {(liveMaskThumbs?.[layer.id] || layer.layerMaskSrc) && (
                               <img
-                                src={layer.layerMaskSrc}
+                                src={liveMaskThumbs?.[layer.id] || layer.layerMaskSrc}
                                 alt="Mask"
                                 className="w-full h-full object-contain bg-black"
                               />

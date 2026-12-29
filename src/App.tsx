@@ -5,6 +5,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActiveSelectionMask,
   AdjustmentType,
   AlbumLayer,
   AlbumSheet,
@@ -23,6 +24,8 @@ import {
   PsdTemplateItem,
   SelectionCombineOp,
   SelectionPoint,
+  ShapeKind,
+  ShapeToolOptions,
   SheetSpec,
   StudioAsset,
   StudioSettings,
@@ -84,14 +87,17 @@ import { ExportPsdModal } from './components/ExportPsdModal';
 import { HueSaturationModal } from './components/HueSaturationModal';
 import { LayerStylesModal } from './components/LayerStylesModal';
 import { AdjustmentModal } from './components/AdjustmentModal';
+import { HistoryPanel } from './components/HistoryPanel';
 import { StudioTooltip } from './components/StudioTooltip';
 import { PFixInteractiveTool } from './components/PFixPanel';
-import { applySeamlessPatchBlend } from './utils/patchBlender';
+import { applySeamlessPatchBlendAsync, applySpotHealBlend } from './utils/patchBlender';
 import { runAutoRemoveBgMask } from './utils/bgRemoval';
 import {
   commitCanvasToSmartObjectBuffer,
   ensureFullResSmartObjectUrl,
+  getSmartObjectBuffer,
 } from './utils/smartObjectStore';
+import { bakeLayerMaskIntoPixels } from './utils/maskEngine';
 import {
   DEFAULT_PFIX_SETTINGS,
   PFixSettings,
@@ -101,6 +107,10 @@ import {
   registerCubeLut,
   renderPFixToDataUrl,
 } from './utils/pfixEngine';
+import { SkinFixSettings, applySkinFixToCanvas } from './utils/skinFixEngine';
+import { selectObjectInRect } from './utils/smartSelectEngine';
+import { DEFAULT_SHAPE_OPTIONS, renderShapeToDataUrl } from './utils/shapeEngine';
+import { bakePerspectiveWarpToCanvas, isPerspectiveIdentity } from './utils/homography';
 
 function createBlankSheet(id = `sheet-${Date.now()}`, title = 'Spread 01'): AlbumSheet {
   const defaultSpec = SHEET_SPECS[0]; // 36x12 in @ 250 DPI
@@ -163,24 +173,173 @@ function insertBuilderBoxesBySide(
   return next;
 }
 
-function shallowCloneSheet(s: AlbumSheet): AlbumSheet {
+function cloneStroke(st: BrushStrokePath): BrushStrokePath {
+  return { ...st, points: st.points.map((p) => ({ ...p })) };
+}
+
+function cloneLayerDeep(l: AlbumLayer): AlbumLayer {
   return {
-    ...s,
-    guides: s.guides.map((g) => ({ ...g })),
-    layers: s.layers.map((l) => ({
-      ...l,
-      stroke: { ...l.stroke },
-      shadow: { ...l.shadow },
-      colorOverlay: l.colorOverlay ? { ...l.colorOverlay } : undefined,
-      clippedPhoto: l.clippedPhoto ? { ...l.clippedPhoto } : l.clippedPhoto,
-    })),
+    ...l,
+    stroke: { ...l.stroke },
+    shadow: { ...l.shadow },
+    outerGlow: l.outerGlow ? { ...l.outerGlow } : undefined,
+    innerGlow: l.innerGlow ? { ...l.innerGlow } : undefined,
+    colorOverlay: l.colorOverlay ? { ...l.colorOverlay } : undefined,
+    gradientOverlay: l.gradientOverlay ? { ...l.gradientOverlay } : undefined,
+    lockFlags: l.lockFlags ? { ...l.lockFlags } : undefined,
+    adjustment: l.adjustment ? { ...l.adjustment } : undefined,
+    hueSat: l.hueSat ? { ...l.hueSat } : undefined,
+    psdGroupPath: l.psdGroupPath ? [...l.psdGroupPath] : undefined,
+    perspectiveCorners: l.perspectiveCorners
+      ? {
+          nw: { ...l.perspectiveCorners.nw },
+          ne: { ...l.perspectiveCorners.ne },
+          se: { ...l.perspectiveCorners.se },
+          sw: { ...l.perspectiveCorners.sw },
+        }
+      : undefined,
+    brushStrokes: l.brushStrokes ? l.brushStrokes.map(cloneStroke) : undefined,
+    maskBrushStrokes: l.maskBrushStrokes ? l.maskBrushStrokes.map(cloneStroke) : undefined,
+    photoMask: l.photoMask
+      ? { ...l.photoMask, strokes: l.photoMask.strokes.map(cloneStroke) }
+      : undefined,
+    smartObjectData: l.smartObjectData ? shallowCloneSheet(l.smartObjectData) : undefined,
+    clippedPhoto: l.clippedPhoto
+      ? {
+          ...l.clippedPhoto,
+          lockedRect: l.clippedPhoto.lockedRect ? { ...l.clippedPhoto.lockedRect } : undefined,
+          smartObjectData: l.clippedPhoto.smartObjectData
+            ? shallowCloneSheet(l.clippedPhoto.smartObjectData)
+            : undefined,
+        }
+      : l.clippedPhoto,
   };
 }
 
+function shallowCloneSheet(s: AlbumSheet): AlbumSheet {
+  return {
+    ...s,
+    spec: { ...s.spec },
+    guides: s.guides.map((g) => ({ ...g })),
+    layers: s.layers.map(cloneLayerDeep),
+    smartObjectSource: s.smartObjectSource ? { ...s.smartObjectSource } : undefined,
+  };
+}
+
+function hasDrawableSmartContent(doc?: AlbumSheet | null): boolean {
+  if (!doc || !Array.isArray(doc.layers) || doc.layers.length === 0) return false;
+  return doc.layers.some(
+    (sl) =>
+      sl &&
+      (Boolean(sl.imageSrc) ||
+        Boolean(sl.nativeSrc) ||
+        Boolean(sl.bgImageSrc) ||
+        Boolean(sl.textContent) ||
+        Boolean(sl.brushStrokes?.length) ||
+        Boolean(sl.clippedPhoto?.src) ||
+        Boolean(sl.originalShapeSrc))
+  );
+}
+
+function createInitialSmartDoc(
+  name: string,
+  src: string,
+  natW: number,
+  natH: number,
+  dpi: number
+): AlbumSheet {
+  const workW = Math.max(120, Math.round(natW));
+  const workH = Math.max(120, Math.round(natH));
+  const uid =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const id = `so-init-${uid.slice(0, 12)}`;
+  const cleanTitle = (name || 'Smart Object').replace(/\.(jpg|jpeg|png|webp|psb|psd)$/i, '');
+  return {
+    id,
+    title: `${cleanTitle}.psb`,
+    spec: {
+      id: `so-spec-${id}`,
+      label: `${workW}×${workH}`,
+      widthInches: Number((workW / Math.max(1, dpi)).toFixed(2)),
+      heightInches: Number((workH / Math.max(1, dpi)).toFixed(2)),
+      dpi,
+      workWidth: workW,
+      workHeight: workH,
+    },
+    layers: [
+      {
+        id: `so-img-${uid.slice(0, 12)}`,
+        name: cleanTitle || 'Layer 1',
+        type: 'image',
+        x: 0,
+        y: 0,
+        width: workW,
+        height: workH,
+        ...DEFAULT_LAYER_STYLE,
+        opacity: 100,
+        blendMode: 'normal',
+        visible: true,
+        imageSrc: src,
+        nativeSrc: src,
+        naturalWidth: workW,
+        naturalHeight: workH,
+        isSmartObject: false,
+      },
+    ],
+    guides: [],
+  };
+}
+
+function createSmartDocFromLayer(layer: AlbumLayer, dpi: number): AlbumSheet | undefined {
+  if (layer.type === 'image') {
+    const src = layer.nativeSrc || layer.pfixOriginalSrc || layer.pfixPreviewSrc || layer.imageSrc;
+    if (!src) return undefined;
+    const natW = Math.max(16, Math.round(layer.naturalWidth || layer.width));
+    const natH = Math.max(16, Math.round(layer.naturalHeight || layer.height));
+    return createInitialSmartDoc(layer.name, src, natW, natH, dpi);
+  }
+  const cloned = shallowCloneSheet({
+    id: 'tmp',
+    title: layer.name,
+    spec: {
+      id: 'tmp-spec',
+      label: `${Math.round(layer.width)}×${Math.round(layer.height)}`,
+      widthInches: Math.max(0.5, Number((layer.width / Math.max(1, dpi)).toFixed(2))),
+      heightInches: Math.max(0.5, Number((layer.height / Math.max(1, dpi)).toFixed(2))),
+      dpi,
+      workWidth: Math.max(16, Math.round(layer.width)),
+      workHeight: Math.max(16, Math.round(layer.height)),
+    },
+    layers: [
+      {
+        ...layer,
+        id: `so-child-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        x: 0,
+        y: 0,
+        rotation: 0,
+        isClippingMask: false,
+        isSmartObject: false,
+        smartObjectData: undefined,
+      },
+    ],
+    guides: [],
+  });
+  const cleanTitle = (layer.name || 'Smart Object').replace(/\.(jpg|jpeg|png|webp|psb|psd)$/i, '');
+  cloned.id = `so-conv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  cloned.title = `${cleanTitle}.psb`;
+  return cloned;
+}
+
 export default function App() {
-  // Multi-PSD open document tabs (Photoshop-style)
-  const [docs, setDocs] = useState<AlbumSheet[]>(() => [createBlankSheet('sheet-1', 'Spread 01')]);
-  const [activeDocId, setActiveDocId] = useState<string>('sheet-1');
+  // Multi-PSD open document tabs (Photoshop-style — starts with clean empty workspace!)
+  const fallbackSheetRef = useRef<AlbumSheet | null>(null);
+  if (!fallbackSheetRef.current) {
+    fallbackSheetRef.current = createBlankSheet('empty-start', 'Untitled-1');
+  }
+  const [docs, setDocs] = useState<AlbumSheet[]>([]);
+  const [activeDocId, setActiveDocId] = useState<string>('');
   const activeDocIdRef = useRef(activeDocId);
   const docsRef = useRef(docs);
   useEffect(() => {
@@ -191,33 +350,51 @@ export default function App() {
   }, [docs]);
 
   const sheet = useMemo(
-    () => docs.find((d) => d.id === activeDocId) || docs[0],
+    () => docs.find((d) => d.id === activeDocId) || docs[0] || fallbackSheetRef.current!,
     [docs, activeDocId]
   );
 
   const setSheet = useCallback((nextOrUpdater: AlbumSheet | ((prev: AlbumSheet) => AlbumSheet)) => {
     const targetId = activeDocIdRef.current;
-    setDocs((prev) =>
-      prev.map((d) => {
+    setDocs((prev) => {
+      if (prev.length === 0) return prev;
+      return prev.map((d) => {
         if (d.id !== targetId) return d;
         return typeof nextOrUpdater === 'function' ? nextOrUpdater(d) : nextOrUpdater;
-      })
-    );
+      });
+    });
   }, []);
 
-  const [historyPast, setHistoryPast] = useState<AlbumSheet[]>([]);
-  const [historyFuture, setHistoryFuture] = useState<AlbumSheet[]>([]);
+  // 100-step labeled Undo/Redo History Engine
+  type HistoryRecord = { id: string; label: string; timestamp: number; sheet: AlbumSheet };
+  const [historyPast, setHistoryPast] = useState<HistoryRecord[]>([]);
+  const [historyFuture, setHistoryFuture] = useState<HistoryRecord[]>([]);
   const latestSheetRef = useRef(sheet);
   const historySnapshotRef = useRef<AlbumSheet | null>(null);
+  const transformCancelSnapshotRef = useRef<AlbumSheet | null>(null);
   useEffect(() => {
     latestSheetRef.current = sheet;
   }, [sheet]);
+
+  // Collapsible & resizable Photoshop 2025 dock layout + Tab fullscreen workspace
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [bottomCollapsed, setBottomCollapsed] = useState(false);
+  const [rightWidth, setRightWidth] = useState(284);
+  const [bottomHeight, setBottomHeight] = useState(172);
+  const [rightBottomTab, setRightBottomTab] = useState<'layers' | 'history'>('layers');
+  const [fullscreenClean, setFullscreenClean] = useState(false);
+  const [liveMaskThumbs, setLiveMaskThumbs] = useState<Record<string, string>>({});
+  const handleLiveMaskThumb = useCallback((layerId: string, dataUrl: string) => {
+    setLiveMaskThumbs((prev) => (prev[layerId] === dataUrl ? prev : { ...prev, [layerId]: dataUrl }));
+  }, []);
 
   // Photoshop studio interactive states
   const [guidesLocked, setGuidesLocked] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [previewBlendMode, setPreviewBlendMode] = useState<BlendMode | null>(null);
   const [soloMaskLayerId, setSoloMaskLayerId] = useState<string | null>(null);
+  const [activeEditTarget, setActiveEditTarget] = useState<'layer' | 'mask'>('layer');
   const [rubylithVisible, setRubylithVisible] = useState(false);
   const [selectionCombineOp, setSelectionCombineOp] = useState<SelectionCombineOp>('replace');
   const [layerStylesLayerId, setLayerStylesLayerId] = useState<string | null>(null);
@@ -330,13 +507,36 @@ export default function App() {
   const pfixReqIdRef = useRef<number>(0);
 
   const [backgroundColor, setBackgroundColor] = useState<string>('#ffffff');
+  const [shapeOptions, setShapeOptions] = useState<ShapeToolOptions>(DEFAULT_SHAPE_OPTIONS);
+  const [autoSelect, setAutoSelect] = useState<boolean>(true);
+  const [autoSelectTarget, setAutoSelectTarget] = useState<'layer' | 'group'>('layer');
+  const [wandOptions, setWandOptions] = useState<{
+    sampleSize: 1 | 3 | 5 | 11;
+    tolerance: number;
+    contiguous: boolean;
+    antiAlias: boolean;
+    sampleAllLayers: boolean;
+    autoEnhance: boolean;
+    objectFinder: boolean;
+  }>({
+    sampleSize: 1,
+    tolerance: 32,
+    contiguous: true,
+    antiAlias: true,
+    sampleAllLayers: false,
+    autoEnhance: true,
+    objectFinder: true,
+  });
   const [selectionPath, setSelectionPath] = useState<SelectionPoint[] | null>(null);
+  const [activeSelectionMask, setActiveSelectionMask] = useState<ActiveSelectionMask | null>(null);
   const [selectionFeather, setSelectionFeather] = useState<number>(0);
   useEffect(() => {
-    if (!selectionPath) setSelectionFeather(0);
-  }, [selectionPath]);
+    if (!selectionPath && !activeSelectionMask) setSelectionFeather(0);
+  }, [selectionPath, activeSelectionMask]);
   useEffect(() => {
     setSelectionFeather(0);
+    setActiveSelectionMask(null);
+    setSelectionPath(null);
   }, [activeDocId]);
   const [cropEditLayerId, setCropEditLayerId] = useState<string | null>(null);
   const [showGuides, setShowGuides] = useState(true); // Ctrl+H toggles!
@@ -535,24 +735,31 @@ export default function App() {
     [sheet.layers, primarySelectedLayerId]
   );
 
-  // History helpers using lightweight shallow cloning (no heavy structuredClone during drag!)
-  const commitSnapshot = useCallback((snapshot: AlbumSheet) => {
-    setHistoryPast((prev) => [...prev.slice(-49), shallowCloneSheet(snapshot)]);
+  // 100-step labeled history helpers using lightweight shallow cloning
+  const makeHistoryRecord = (snapshot: AlbumSheet, label: string) => ({
+    id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    label,
+    timestamp: Date.now(),
+    sheet: shallowCloneSheet(snapshot),
+  });
+
+  const commitSnapshot = useCallback((snapshot: AlbumSheet, label = 'Edit Layer') => {
+    setHistoryPast((prev) => [...prev.slice(-99), makeHistoryRecord(snapshot, label)]);
     setHistoryFuture([]);
   }, []);
 
   const commitHistoryNow = useCallback(() => {
     if (historySnapshotRef.current) {
-      commitSnapshot(historySnapshotRef.current);
+      commitSnapshot(historySnapshotRef.current, 'Transform / Move');
       historySnapshotRef.current = null;
     }
   }, [commitSnapshot]);
 
   const mutateSheet = useCallback(
-    (updater: (prev: AlbumSheet) => AlbumSheet, commitHistory = true) => {
+    (updater: (prev: AlbumSheet) => AlbumSheet, commitHistory = true, label = 'Document Edit') => {
       setSheet((prev) => {
         if (commitHistory) {
-          setHistoryPast((past) => [...past.slice(-49), shallowCloneSheet(prev)]);
+          setHistoryPast((past) => [...past.slice(-99), makeHistoryRecord(prev, label)]);
           setHistoryFuture([]);
           historySnapshotRef.current = null;
         } else if (!historySnapshotRef.current) {
@@ -561,30 +768,72 @@ export default function App() {
         return updater(prev);
       });
     },
-    []
+    [setSheet]
   );
 
   const handleUndo = useCallback(() => {
     setHistoryPast((past) => {
       if (past.length === 0) return past;
       const previous = past[past.length - 1];
-      setHistoryFuture((future) => [shallowCloneSheet(latestSheetRef.current), ...future]);
-      setSheet(previous);
+      setHistoryFuture((future) => [
+        makeHistoryRecord(latestSheetRef.current, previous.label),
+        ...future.slice(0, 99),
+      ]);
+      setSheet(previous.sheet);
       historySnapshotRef.current = null;
       return past.slice(0, -1);
     });
-  }, []);
+  }, [setSheet]);
 
   const handleRedo = useCallback(() => {
     setHistoryFuture((future) => {
       if (future.length === 0) return future;
       const next = future[0];
-      setHistoryPast((past) => [...past, shallowCloneSheet(latestSheetRef.current)]);
-      setSheet(next);
+      setHistoryPast((past) => [
+        ...past.slice(-99),
+        makeHistoryRecord(latestSheetRef.current, next.label),
+      ]);
+      setSheet(next.sheet);
       historySnapshotRef.current = null;
       return future.slice(1);
     });
-  }, []);
+  }, [setSheet]);
+
+  const handleJumpToPastHistory = useCallback(
+    (index: number) => {
+      setHistoryPast((past) => {
+        if (index < 0 || index >= past.length) return past;
+        const target = past[index];
+        const movedToFuture = [
+          ...past.slice(index + 1).reverse(),
+          makeHistoryRecord(latestSheetRef.current, target.label),
+        ];
+        setHistoryFuture((future) => [...movedToFuture, ...future].slice(0, 100));
+        setSheet(target.sheet);
+        historySnapshotRef.current = null;
+        return past.slice(0, index);
+      });
+    },
+    [setSheet]
+  );
+
+  const handleJumpToFutureHistory = useCallback(
+    (index: number) => {
+      setHistoryFuture((future) => {
+        if (index < 0 || index >= future.length) return future;
+        const target = future[index];
+        const movedToPast = [
+          makeHistoryRecord(latestSheetRef.current, target.label),
+          ...future.slice(0, index),
+        ];
+        setHistoryPast((past) => [...past, ...movedToPast].slice(-100));
+        setSheet(target.sheet);
+        historySnapshotRef.current = null;
+        return future.slice(index + 1);
+      });
+    },
+    [setSheet]
+  );
 
   // Multi-layer selection handlers
   const handleSelectLayerCanvas = useCallback(
@@ -665,6 +914,9 @@ export default function App() {
         y: number;
         width: number;
         height: number;
+        fontSize?: number;
+        textScaleX?: number;
+        textScaleY?: number;
         lockedRect?: { x: number; y: number; width: number; height: number };
       }>,
       commitHistory = false
@@ -682,6 +934,9 @@ export default function App() {
               y: u.y,
               width: u.width,
               height: u.height,
+              ...(u.fontSize !== undefined ? { fontSize: u.fontSize } : {}),
+              ...(u.textScaleX !== undefined ? { textScaleX: u.textScaleX } : {}),
+              ...(u.textScaleY !== undefined ? { textScaleY: u.textScaleY } : {}),
               shapeModified: true,
               ...(u.lockedRect && l.clippedPhoto
                 ? {
@@ -711,6 +966,16 @@ export default function App() {
     patch.shapeFillColor !== undefined ||
     patch.boxFillColor !== undefined;
 
+  const isDynamicClipBoxName = (name?: string): boolean => {
+    const trimmedUpper = (name || '').trim().toUpperCase();
+    return (
+      trimmedUpper === 'RAPID_CLIP_BOX' ||
+      trimmedUpper === 'RAPID_CLIP_BOX_V' ||
+      trimmedUpper.startsWith('RAPID_CLIP_BOX_') ||
+      trimmedUpper.startsWith('RAPID_CLIP_BOX ')
+    );
+  };
+
   const handleUpdateLayer = useCallback(
     (id: string, patch: Partial<AlbumLayer>, commitHistory = false) => {
       const markShape = isShapeAttrPatch(patch);
@@ -723,11 +988,7 @@ export default function App() {
             let reactiveClipPatch: Partial<AlbumLayer> = {};
             if (patch.name !== undefined) {
               const trimmedUpper = patch.name.trim().toUpperCase();
-              const isClipName =
-                trimmedUpper === 'RAPID_CLIP_BOX' ||
-                trimmedUpper === 'RAPID_CLIP_BOX_V' ||
-                trimmedUpper.startsWith('RAPID_CLIP_BOX_') ||
-                trimmedUpper.startsWith('RAPID_CLIP_BOX ');
+              const isClipName = isDynamicClipBoxName(patch.name);
               reactiveClipPatch = {
                 isClipContainer: isClipName,
                 ...(isClipName && trimmedUpper.includes('_V')
@@ -874,6 +1135,101 @@ export default function App() {
         };
         layers.splice(Math.max(1, toIdx), 0, syncedMoved);
         return { ...prev, layers };
+      }, true);
+    },
+    [mutateSheet]
+  );
+
+  // Full Photoshop-style Group / Folder & Layer Tree Drag-and-Drop Reordering
+  const handleReorderTree = useCallback(
+    (
+      drag: { kind: 'layer'; id: string } | { kind: 'group'; groupKey: string },
+      drop:
+        | { kind: 'layer'; id: string; position: 'above' | 'below' }
+        | { kind: 'group'; groupKey: string; position: 'above' | 'below' | 'inside' }
+    ) => {
+      mutateSheet((prev) => {
+        const layers = [...prev.layers];
+        const matchesGroup = (l: AlbumLayer, key: string) => {
+          const path = l.psdGroupPath || [];
+          const joined = path.join('/');
+          return joined === key || joined.startsWith(`${key}/`);
+        };
+        // Guard against dropping a parent group inside itself or any descendant group
+        if (
+          drag.kind === 'group' &&
+          drop.kind === 'group' &&
+          (drop.groupKey === drag.groupKey || drop.groupKey.startsWith(`${drag.groupKey}/`))
+        ) {
+          return prev;
+        }
+
+        // Extract moving block (preserving internal bottom-to-top Z-order)
+        let movedBlock: AlbumLayer[] = [];
+        const remaining: AlbumLayer[] = [];
+        for (const l of layers) {
+          const isMoving =
+            drag.kind === 'layer'
+              ? l.id === drag.id && l.type !== 'background'
+              : matchesGroup(l, drag.groupKey) && l.type !== 'background';
+          if (isMoving) movedBlock.push(l);
+          else remaining.push(l);
+        }
+        if (movedBlock.length === 0) return prev;
+
+        // Determine new parent group path & insertion index (layers array is bottom-to-top!)
+        let newParentPath: string[] = [];
+        let insertIdx = remaining.length;
+
+        if (drop.kind === 'layer') {
+          const tIdx = remaining.findIndex((l) => l.id === drop.id);
+          if (tIdx === -1) return prev;
+          newParentPath = remaining[tIdx].psdGroupPath ? [...remaining[tIdx].psdGroupPath!] : [];
+          // Panel renders reversed: visual 'above' = higher index (tIdx + 1), visual 'below' = lower index (tIdx)
+          insertIdx = drop.position === 'above' ? tIdx + 1 : Math.max(1, tIdx);
+        } else {
+          const targetSegs = drop.groupKey.split('/');
+          const groupIndices = remaining
+            .map((l, idx) => (matchesGroup(l, drop.groupKey) ? idx : -1))
+            .filter((idx) => idx >= 0);
+          if (groupIndices.length === 0) return prev;
+          const minIdx = groupIndices[0];
+          const maxIdx = groupIndices[groupIndices.length - 1];
+          if (drop.position === 'inside') {
+            newParentPath = targetSegs;
+            insertIdx = maxIdx + 1;
+          } else if (drop.position === 'above') {
+            newParentPath = targetSegs.slice(0, -1);
+            insertIdx = maxIdx + 1;
+          } else {
+            newParentPath = targetSegs.slice(0, -1);
+            insertIdx = Math.max(1, minIdx);
+          }
+        }
+
+        // Remap psdGroupPath cleanly for moved layer or moved group (+ its nested sub-groups!)
+        movedBlock = movedBlock.map((l) => {
+          if (drag.kind === 'layer') {
+            return {
+              ...l,
+              psdGroupPath: newParentPath.length > 0 ? [...newParentPath] : undefined,
+            };
+          }
+          const origSegs = l.psdGroupPath || [];
+          const dragSegs = drag.groupKey.split('/');
+          const relSuffix = origSegs.slice(dragSegs.length - 1);
+          const nextPath = [...newParentPath, ...relSuffix];
+          return {
+            ...l,
+            psdGroupPath: nextPath.length > 0 ? nextPath : undefined,
+          };
+        });
+
+        // Never place anything below the background layer (index 0)
+        const minAllowed = remaining[0]?.type === 'background' ? 1 : 0;
+        const safeIdx = Math.max(minAllowed, Math.min(remaining.length, insertIdx));
+        remaining.splice(safeIdx, 0, ...movedBlock);
+        return { ...prev, layers: remaining };
       }, true);
     },
     [mutateSheet]
@@ -1048,12 +1404,15 @@ export default function App() {
         primarySelectedLayerId,
         {
           hasLayerMask: true,
+          layerMaskEnabled: true,
+          layerMaskLinked: true,
           maskModified: true,
           layerMaskInverted: inverted,
           maskBrushStrokes: [],
         },
         true
       );
+      setActiveEditTarget('mask');
       setBrushSettings((prev) => ({ ...prev, color: inverted ? '#ffffff' : '#000000' }));
       setTool('brush');
       pushToast(
@@ -1108,21 +1467,43 @@ export default function App() {
     );
   }, []);
 
+  const handleSelectEditTarget = useCallback(
+    (layerId: string, target: 'layer' | 'mask') => {
+      setSelectedLayerIds([layerId]);
+      setSelectedClipTarget('slot');
+      setActiveEditTarget(target);
+      lastClickedLayerIdRef.current = layerId;
+      if (target === 'mask') {
+        const l = sheet.layers.find((x) => x.id === layerId);
+        const isInverted = Boolean(l?.layerMaskInverted);
+        setBrushSettings((prev) => ({
+          ...prev,
+          color: l?.layerMaskSrc ? '#ffffff' : isInverted ? '#ffffff' : '#000000',
+        }));
+        setTool('brush');
+      }
+    },
+    [sheet.layers]
+  );
+
   const handleSelectMaskTarget = useCallback(
     (layerId: string, target: 'slot' | 'photo') => {
       setSelectedLayerIds([layerId]);
       setSelectedClipTarget(target);
+      setActiveEditTarget('mask');
       lastClickedLayerIdRef.current = layerId;
       const l = sheet.layers.find((x) => x.id === layerId);
       const isInverted =
         target === 'photo' ? Boolean(l?.photoMask?.inverted) : Boolean(l?.layerMaskInverted);
       setBrushSettings((prev) => ({
         ...prev,
-        color: isInverted ? '#ffffff' : '#000000',
+        color: target === 'slot' && l?.layerMaskSrc ? '#ffffff' : isInverted ? '#ffffff' : '#000000',
       }));
       setTool('brush');
       pushToast(
-        isInverted
+        target === 'slot' && l?.layerMaskSrc
+          ? 'BG Mask active — paint WHITE to restore areas, BLACK to hide (press X to swap).'
+          : isInverted
           ? 'Mask active — paint WHITE to reveal (press X to toggle Black/White).'
           : 'Mask active — paint BLACK to hide (press X to toggle Black/White).',
         'info'
@@ -1487,11 +1868,35 @@ export default function App() {
     (docId: string) => {
       setDocs((prev) => {
         const closing = prev.find((d) => d.id === docId);
-        if (closing) {
-          const activePhotoSrcs = new Set(photosRef.current.map((p) => p.src));
+        if (closing && !closing.smartObjectSource) {
+          const retainedUrls = new Set<string>(photosRef.current.map((p) => p.src));
+          const collectUrls = (doc: AlbumSheet) => {
+            for (const l of doc.layers) {
+              for (const u of [
+                l.imageSrc,
+                l.nativeSrc,
+                l.pfixOriginalSrc,
+                l.pfixPreviewSrc,
+                l.originalShapeSrc,
+                l.bgImageSrc,
+                l.layerMaskSrc,
+                l.clippedPhoto?.src,
+                l.clippedPhoto?.nativeSrc,
+                l.clippedPhoto?.pfixOriginalSrc,
+                l.clippedPhoto?.pfixPreviewSrc,
+              ]) {
+                if (u) retainedUrls.add(u);
+              }
+              if (l.smartObjectData) collectUrls(l.smartObjectData);
+              if (l.clippedPhoto?.smartObjectData) collectUrls(l.clippedPhoto.smartObjectData);
+            }
+          };
+          for (const d of prev) {
+            if (d.id !== docId) collectUrls(d);
+          }
           for (const l of closing.layers) {
             for (const u of [l.imageSrc, l.originalShapeSrc, l.bgImageSrc]) {
-              if (u && u.startsWith('blob:') && !activePhotoSrcs.has(u)) {
+              if (u && u.startsWith('blob:') && !retainedUrls.has(u)) {
                 try {
                   URL.revokeObjectURL(u);
                 } catch {
@@ -1503,9 +1908,8 @@ export default function App() {
         }
         const remaining = prev.filter((d) => d.id !== docId);
         if (remaining.length === 0) {
-          const fresh = createBlankSheet(`sheet-${Date.now()}`, 'Spread 01');
-          setActiveDocId(fresh.id);
-          return [fresh];
+          setActiveDocId('');
+          return [];
         }
         if (activeDocIdRef.current === docId) {
           setActiveDocId(remaining[remaining.length - 1].id);
@@ -1543,7 +1947,7 @@ export default function App() {
         height: h,
         ...DEFAULT_LAYER_STYLE,
         slotOrientation: h > w ? 'portrait' : 'landscape',
-        isShapeLayer: !maskUrl,
+        isShapeLayer: false,
         shapeFillColor: maskUrl ? '#32323c' : '#25252b',
         maskShape: maskUrl ? 'none' : shape,
         maskUrl,
@@ -1564,7 +1968,186 @@ export default function App() {
     [mutateSheet, primarySelectedLayerId, pushToast, sheet.spec.workHeight, sheet.spec.workWidth]
   );
 
-  const handleDuplicateSelected = useCallback(() => {
+  const handleDuplicateSelected = useCallback(async () => {
+    const curSheet = latestSheetRef.current;
+    const primaryId = selectedLayerIds[selectedLayerIds.length - 1] || null;
+    const activePts =
+      selectionPath && selectionPath.length >= 3
+        ? selectionPath
+        : activeSelectionMask?.paths[0]?.points;
+
+    // CASE A: Active selection exists -> "Layer Via Copy" copies ONLY pixels inside selection from active layer!
+    if (activePts && activePts.length >= 3 && primaryId) {
+      const target = curSheet.layers.find((l) => l.id === primaryId);
+      if (target && target.type !== 'background') {
+        const isClip = target.type === 'clip_box' && Boolean(target.clippedPhoto);
+        const srcUrl = isClip
+          ? target.clippedPhoto!.pfixPreviewSrc || target.clippedPhoto!.src
+          : target.pfixPreviewSrc || target.imageSrc;
+
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of activePts) {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const pad = selectionFeather > 0 ? Math.ceil(selectionFeather * 2) + 2 : 0;
+        const bx = Math.floor(minX) - pad;
+        const by = Math.floor(minY) - pad;
+        const bw = Math.max(4, Math.ceil(maxX - minX) + pad * 2);
+        const bh = Math.max(4, Math.ceil(maxY - minY) + pad * 2);
+
+        if (srcUrl) {
+          const img = await new Promise<HTMLImageElement | null>((resolve) => {
+            const el = new Image();
+            if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) {
+              el.crossOrigin = 'anonymous';
+            }
+            el.onload = () => resolve(el);
+            el.onerror = () => resolve(null);
+            el.src = srcUrl;
+          });
+          if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            const sheetRect = isClip
+              ? target.clippedPhoto!.lockedRect ||
+                (() => {
+                  const f = computeFittedImageRect(
+                    target.clippedPhoto!.naturalWidth || img.naturalWidth,
+                    target.clippedPhoto!.naturalHeight || img.naturalHeight,
+                    target.width,
+                    target.height,
+                    target.clippedPhoto!.fitMode,
+                    target.clippedPhoto!.scale,
+                    target.clippedPhoto!.panX,
+                    target.clippedPhoto!.panY
+                  );
+                  return {
+                    x: target.x + f.offsetX,
+                    y: target.y + f.offsetY,
+                    width: f.drawW,
+                    height: f.drawH,
+                  };
+                })()
+              : { x: target.x, y: target.y, width: target.width, height: target.height };
+
+            const scaleX = img.naturalWidth / Math.max(1, sheetRect.width);
+            const scaleY = img.naturalHeight / Math.max(1, sheetRect.height);
+            const cw = Math.max(4, Math.min(2400, Math.round(bw * Math.max(1, scaleX))));
+            const ch = Math.max(4, Math.min(2400, Math.round(bh * Math.max(1, scaleY))));
+            const sx = cw / bw;
+            const sy = ch / bh;
+
+            const out = document.createElement('canvas');
+            out.width = cw;
+            out.height = ch;
+            const octx = out.getContext('2d');
+            if (octx) {
+              octx.save();
+              if (selectionFeather > 0) {
+                octx.filter = `blur(${Math.max(0.5, selectionFeather * sx).toFixed(1)}px)`;
+              }
+              octx.beginPath();
+              activePts.forEach((p, i) => {
+                const px = (p.x - bx) * sx;
+                const py = (p.y - by) * sy;
+                if (i === 0) octx.moveTo(px, py);
+                else octx.lineTo(px, py);
+              });
+              octx.closePath();
+              octx.fillStyle = '#ffffff';
+              octx.fill();
+              octx.filter = 'none';
+              octx.globalCompositeOperation = 'source-in';
+              octx.drawImage(
+                img,
+                (sheetRect.x - bx) * sx,
+                (sheetRect.y - by) * sy,
+                sheetRect.width * sx,
+                sheetRect.height * sy
+              );
+              octx.restore();
+
+              const newId = `copy-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              const copyLayer: AlbumLayer = {
+                id: newId,
+                name: `${target.name} (Copy)`,
+                type: 'image',
+                x: bx,
+                y: by,
+                width: bw,
+                height: bh,
+                ...DEFAULT_LAYER_STYLE,
+                opacity: 100,
+                blendMode: 'normal',
+                visible: true,
+                imageSrc: out.toDataURL('image/png'),
+                naturalWidth: cw,
+                naturalHeight: ch,
+                isShapeLayer: false,
+              };
+              mutateSheet(
+                (prev) => ({
+                  ...prev,
+                  layers: insertAboveSelected(prev.layers, [copyLayer], target.id),
+                }),
+                true
+              );
+              setSelectedLayerIds([newId]);
+              setSelectedClipTarget('slot');
+              pushToast('Layer Via Copy created from active selection.', 'success');
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    // CASE B: Clipped photo specifically selected -> duplicate ONLY the clipped photo (NEVER duplicate base RAPID_CLIP_BOX!)
+    if (selectedClipTarget === 'photo' && selectedLayerIds.length === 1 && primaryId) {
+      const target = curSheet.layers.find((l) => l.id === primaryId);
+      if (target && target.type === 'clip_box' && target.clippedPhoto) {
+        const cp = target.clippedPhoto;
+        const rect = cp.lockedRect || {
+          x: target.x,
+          y: target.y,
+          width: target.width,
+          height: target.height,
+        };
+        const newId = `photo-copy-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const photoCopy: AlbumLayer = {
+          id: newId,
+          name: `${target.name} Photo copy`,
+          type: 'image',
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+          ...DEFAULT_LAYER_STYLE,
+          opacity: target.opacity ?? 100,
+          blendMode: target.blendMode || 'normal',
+          visible: true,
+          imageSrc: cp.pfixPreviewSrc || cp.src,
+          naturalWidth: cp.naturalWidth,
+          naturalHeight: cp.naturalHeight,
+          isClippingMask: true,
+          isShapeLayer: false,
+        };
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: insertAboveSelected(prev.layers, [photoCopy], target.id),
+          }),
+          true
+        );
+        setSelectedLayerIds([newId]);
+        setSelectedClipTarget('slot');
+        pushToast(`Duplicated photo "${photoCopy.name}" (base clip box untouched).`, 'success');
+        return;
+      }
+    }
+
+    // CASE C: Duplicate ONLY explicitly selected layer(s)
     if (selectedLayerIds.length === 0) return;
     const selSet = new Set(selectedLayerIds);
     mutateSheet((prev) => {
@@ -1573,12 +2156,30 @@ export default function App() {
       for (let i = nextLayers.length - 1; i >= 0; i--) {
         const orig = nextLayers[i];
         if (!selSet.has(orig.id) || orig.type === 'background') continue;
+        const clonedRaw = shallowCloneSheet({ ...prev, layers: [orig] }).layers[0];
+        let linkedKey = orig.smartObjectKey;
+        if (orig.isSmartObject && !linkedKey && orig.type !== 'clip_box') {
+          linkedKey = `${prev.id}:${orig.id}:image`;
+          nextLayers[i] = { ...orig, smartObjectKey: linkedKey };
+        }
+        let linkedClipKey = orig.clippedPhoto?.smartObjectKey;
+        if (orig.type === 'clip_box' && orig.clippedPhoto?.isSmartObject && !linkedClipKey) {
+          linkedClipKey = `${prev.id}:${orig.id}:clip_photo`;
+          nextLayers[i] = {
+            ...orig,
+            clippedPhoto: { ...orig.clippedPhoto, smartObjectKey: linkedClipKey },
+          };
+        }
         const clone: AlbumLayer = {
-          ...shallowCloneSheet({ ...prev, layers: [orig] }).layers[0],
+          ...clonedRaw,
           id: `${orig.type}-${Math.random().toString(36).slice(2, 9)}`,
           name: `${orig.name} copy`,
           x: orig.x,
           y: orig.y,
+          ...(linkedKey ? { smartObjectKey: linkedKey } : {}),
+          ...(clonedRaw.clippedPhoto && linkedClipKey
+            ? { clippedPhoto: { ...clonedRaw.clippedPhoto, smartObjectKey: linkedClipKey } }
+            : {}),
         };
         nextLayers.splice(i + 1, 0, clone);
         newIds.push(clone.id);
@@ -1586,7 +2187,7 @@ export default function App() {
       if (newIds.length > 0) setSelectedLayerIds(newIds);
       return { ...prev, layers: nextLayers };
     }, true);
-  }, [mutateSheet, selectedLayerIds]);
+  }, [activeSelectionMask, mutateSheet, pushToast, selectedClipTarget, selectedLayerIds, selectionFeather, selectionPath]);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedLayerIds.length === 0) return;
@@ -1719,7 +2320,8 @@ export default function App() {
       const newId = `so-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       let soDoc: AlbumSheet;
 
-      if (savedData) {
+      // Safety Hydration: ONLY reuse savedData when it actually contains drawable child layers!
+      if (savedData && hasDrawableSmartContent(savedData)) {
         soDoc = {
           ...shallowCloneSheet(savedData),
           id: newId,
@@ -1780,6 +2382,25 @@ export default function App() {
         };
       }
 
+      const ensuredSoKey = soKey || `${parentDoc.id}:${layer.id}:${target}`;
+      if (!soKey) {
+        setDocs((prev) =>
+          prev.map((d) => {
+            if (d.id !== parentDoc.id) return d;
+            return {
+              ...d,
+              layers: d.layers.map((l) => {
+                if (l.id !== layer.id) return l;
+                if (isClip && l.clippedPhoto) {
+                  return { ...l, clippedPhoto: { ...l.clippedPhoto, smartObjectKey: ensuredSoKey } };
+                }
+                return { ...l, smartObjectKey: ensuredSoKey };
+              }),
+            };
+          })
+        );
+      }
+
       setDocs((prev) => [...prev, soDoc]);
       setActiveDocId(soDoc.id);
       setSelectedLayerIds(soDoc.layers.length > 0 ? [soDoc.layers[0].id] : []);
@@ -1810,8 +2431,17 @@ export default function App() {
           im.onerror = () => resolve(null);
           im.src = renderedDataUrl;
         });
+        // Resolve shared smartObjectKey BEFORE writing buffer so ALL linked instances read the exact same full-res pixels!
+        const parentDocBefore = docsRef.current.find((d) => d.id === srcRef.parentDocId);
+        const primaryTarget = parentDocBefore?.layers.find((l) => l.id === srcRef.targetLayerId);
+        const existingSharedKey =
+          srcRef.targetKind === 'clip_photo'
+            ? primaryTarget?.clippedPhoto?.smartObjectKey
+            : primaryTarget?.smartObjectKey;
+        const effectiveSoKey =
+          existingSharedKey || `${srcRef.parentDocId}:${srcRef.targetLayerId}:${srcRef.targetKind}`;
+
         let losslessUrl = renderedDataUrl;
-        let nextSoKey: string | undefined;
         if (tempImg) {
           const off = document.createElement('canvas');
           off.width = tempImg.naturalWidth;
@@ -1819,40 +2449,51 @@ export default function App() {
           const octx = off.getContext('2d');
           if (octx) {
             octx.drawImage(tempImg, 0, 0);
-            nextSoKey = `${srcRef.parentDocId}:${srcRef.targetLayerId}:${srcRef.targetKind}`;
-            const savedEntry = await commitCanvasToSmartObjectBuffer(nextSoKey, off);
+            const savedEntry = await commitCanvasToSmartObjectBuffer(effectiveSoKey, off);
             losslessUrl = savedEntry.url;
           }
         }
 
         const snapshot = shallowCloneSheet(soDoc);
+        let syncedCount = 0;
+
         setDocs((prev) =>
           prev.map((d) => {
             if (d.id !== srcRef.parentDocId) return d;
             return {
               ...d,
               layers: d.layers.map((l) => {
-                if (l.id !== srcRef.targetLayerId) return l;
                 if (srcRef.targetKind === 'clip_photo' && l.clippedPhoto) {
-                  return {
-                    ...l,
-                    clippedPhoto: {
-                      ...l.clippedPhoto,
-                      src: losslessUrl,
-                      nativeSrc: losslessUrl,
-                      smartObjectKey: nextSoKey,
-                      pfixOriginalSrc: losslessUrl,
-                      pfixPreviewSrc: undefined,
-                      isSmartObject: true,
-                      smartObjectData: snapshot,
-                    },
-                  };
+                  const matchesClip =
+                    l.id === srcRef.targetLayerId ||
+                    Boolean(existingSharedKey && l.clippedPhoto.smartObjectKey === existingSharedKey);
+                  if (matchesClip) {
+                    syncedCount++;
+                    return {
+                      ...l,
+                      clippedPhoto: {
+                        ...l.clippedPhoto,
+                        src: losslessUrl,
+                        nativeSrc: losslessUrl,
+                        smartObjectKey: effectiveSoKey,
+                        pfixOriginalSrc: losslessUrl,
+                        pfixPreviewSrc: undefined,
+                        isSmartObject: true,
+                        smartObjectData: snapshot,
+                      },
+                    };
+                  }
                 }
+                const matchesLayer =
+                  l.id === srcRef.targetLayerId ||
+                  Boolean(existingSharedKey && l.smartObjectKey === existingSharedKey);
+                if (!matchesLayer) return l;
+                syncedCount++;
                 return {
                   ...l,
                   imageSrc: losslessUrl,
                   nativeSrc: losslessUrl,
-                  smartObjectKey: nextSoKey,
+                  smartObjectKey: effectiveSoKey,
                   pfixOriginalSrc: losslessUrl,
                   pfixPreviewSrc: undefined,
                   isSmartObject: true,
@@ -1862,7 +2503,12 @@ export default function App() {
             };
           })
         );
-        pushToast(`Saved lossless Smart Object "${soDoc.title}".`, 'success');
+        pushToast(
+          syncedCount > 1
+            ? `Saved "${soDoc.title}" and synced ${syncedCount} linked instances.`
+            : `Saved lossless Smart Object "${soDoc.title}".`,
+          'success'
+        );
       } catch (err) {
         pushToast(
           `Smart Object save failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1872,6 +2518,311 @@ export default function App() {
     },
     [pushToast]
   );
+
+  // Bake high-quality resampled pixels & mask on Ctrl+T Enter commit for non-Smart-Object raster layers
+  const handleCommitTransform = useCallback(async () => {
+    const snap = transformCancelSnapshotRef.current;
+    transformCancelSnapshotRef.current = null;
+    if (!snap) return;
+
+    const current = latestSheetRef.current;
+    const origById = new Map(snap.layers.map((l) => [l.id, l]));
+    const changedLayers = current.layers.filter((l) => {
+      const orig = origById.get(l.id);
+      if (!orig || l.type === 'background') return false;
+      const sizeChanged = Math.abs(l.width - orig.width) > 1 || Math.abs(l.height - orig.height) > 1;
+      const hasQuadWarp =
+        Boolean(l.perspectiveCorners) &&
+        !isPerspectiveIdentity(l.width, l.height, l.perspectiveCorners);
+      if (!sizeChanged && !hasQuadWarp) return false;
+      if (hasQuadWarp && !l.isSmartObject && (l.type === 'image' || l.isShapeLayer) && l.imageSrc) {
+        return true;
+      }
+      if (l.isShapeLayer && l.shapeOptions && sizeChanged) return true;
+      if (l.type === 'image' && !l.isSmartObject && !l.isShapeLayer && l.imageSrc && sizeChanged) {
+        return true;
+      }
+      if (l.type === 'clip_box' && (l.maskUrl || l.originalShapeSrc) && (sizeChanged || hasQuadWarp)) {
+        return true;
+      }
+      if (l.layerMaskSrc && !l.isSmartObject && (sizeChanged || hasQuadWarp)) return true;
+      return false;
+    });
+
+    if (changedLayers.length === 0) return;
+
+    const loadImgEl = (url: string): Promise<HTMLImageElement | null> =>
+      new Promise<HTMLImageElement | null>((resolve) => {
+        const el = new Image();
+        if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+          el.crossOrigin = 'anonymous';
+        }
+        el.onload = () => resolve(el);
+        el.onerror = () => resolve(null);
+        el.src = url;
+      });
+
+    const resampleUrl = async (url: string, targetW: number, targetH: number): Promise<string | null> => {
+      try {
+        const img = await loadImgEl(url);
+        if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+        const w = Math.max(4, Math.min(8192, Math.round(targetW)));
+        const h = Math.max(4, Math.min(8192, Math.round(targetH)));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, w, h);
+        if (typeof createImageBitmap === 'function') {
+          createImageBitmap(canvas).then((bm) => bm.close()).catch(() => {});
+        }
+        return canvas.toDataURL('image/png');
+      } catch {
+        return null;
+      }
+    };
+
+    const warpUrl = async (
+      url: string,
+      origW: number,
+      origH: number,
+      corners: NonNullable<AlbumLayer['perspectiveCorners']>
+    ) => {
+      try {
+        const img = await loadImgEl(url);
+        if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+        const baked = bakePerspectiveWarpToCanvas(img, origW, origH, corners);
+        if (!baked) return null;
+        if (typeof createImageBitmap === 'function') {
+          createImageBitmap(baked.canvas).then((bm) => bm.close()).catch(() => {});
+        }
+        return {
+          url: baked.canvas.toDataURL('image/png'),
+          offsetX: baked.offsetX,
+          offsetY: baked.offsetY,
+          width: baked.width,
+          height: baked.height,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const patchMap = new Map<string, Partial<AlbumLayer>>();
+    await Promise.all(
+      changedLayers.map(async (layer) => {
+        const newW = Math.max(4, Math.round(layer.width));
+        const newH = Math.max(4, Math.round(layer.height));
+        const hasQuadWarp =
+          Boolean(layer.perspectiveCorners) &&
+          !isPerspectiveIdentity(layer.width, layer.height, layer.perspectiveCorners);
+
+        // Bake Distort / Skew / 3D Perspective quad directly into pixels for non-Smart-Object raster & shape layers!
+        if (hasQuadWarp && layer.perspectiveCorners && !layer.isSmartObject && layer.imageSrc) {
+          const [warpedImg, warpedMask] = await Promise.all([
+            warpUrl(layer.imageSrc, newW, newH, layer.perspectiveCorners),
+            layer.layerMaskSrc
+              ? warpUrl(layer.layerMaskSrc, newW, newH, layer.perspectiveCorners)
+              : Promise.resolve(null),
+          ]);
+          if (warpedImg) {
+            const patch: Partial<AlbumLayer> = {
+              x: Math.round(layer.x + warpedImg.offsetX),
+              y: Math.round(layer.y + warpedImg.offsetY),
+              width: warpedImg.width,
+              height: warpedImg.height,
+              imageSrc: warpedImg.url,
+              nativeSrc: warpedImg.url,
+              naturalWidth: warpedImg.width,
+              naturalHeight: warpedImg.height,
+              perspectiveCorners: undefined,
+            };
+            if (warpedMask) {
+              patch.layerMaskSrc = warpedMask.url;
+            }
+            patchMap.set(layer.id, patch);
+            return;
+          }
+        }
+
+        const isVectorShape = Boolean(layer.isShapeLayer && layer.shapeOptions);
+        const shouldResampleImg =
+          layer.type === 'image' && !layer.isSmartObject && !layer.isShapeLayer && Boolean(layer.imageSrc);
+        const shouldResampleClipMask = layer.type === 'clip_box' && Boolean(layer.maskUrl);
+        const shouldResampleClipOrig = layer.type === 'clip_box' && Boolean(layer.originalShapeSrc);
+        const [newImgUrl, newMaskUrl, newClipMaskUrl, newClipOrigUrl] = await Promise.all([
+          isVectorShape && layer.shapeOptions
+            ? Promise.resolve(renderShapeToDataUrl(newW, newH, layer.shapeOptions) || null)
+            : shouldResampleImg && layer.imageSrc
+              ? resampleUrl(layer.imageSrc, newW, newH)
+              : Promise.resolve(null),
+          layer.layerMaskSrc && !layer.isSmartObject
+            ? resampleUrl(layer.layerMaskSrc, newW, newH)
+            : Promise.resolve(null),
+          shouldResampleClipMask && layer.maskUrl
+            ? hasQuadWarp && layer.perspectiveCorners
+              ? warpUrl(layer.maskUrl, newW, newH, layer.perspectiveCorners).then((w) => w?.url || null)
+              : resampleUrl(layer.maskUrl, newW, newH)
+            : Promise.resolve(null),
+          shouldResampleClipOrig && layer.originalShapeSrc
+            ? hasQuadWarp && layer.perspectiveCorners
+              ? warpUrl(layer.originalShapeSrc, newW, newH, layer.perspectiveCorners).then((w) => w?.url || null)
+              : resampleUrl(layer.originalShapeSrc, newW, newH)
+            : Promise.resolve(null),
+        ]);
+        const patch: Partial<AlbumLayer> = {};
+        if (newImgUrl) {
+          patch.imageSrc = newImgUrl;
+          patch.nativeSrc = newImgUrl;
+          patch.naturalWidth = newW;
+          patch.naturalHeight = newH;
+        }
+        if (newMaskUrl) {
+          patch.layerMaskSrc = newMaskUrl;
+        }
+        if (newClipMaskUrl) {
+          patch.maskUrl = newClipMaskUrl;
+        }
+        if (newClipOrigUrl) {
+          patch.originalShapeSrc = newClipOrigUrl;
+        }
+        if (Object.keys(patch).length > 0) {
+          patchMap.set(layer.id, patch);
+        }
+      })
+    );
+
+    if (patchMap.size > 0) {
+      mutateSheet(
+        (prev) => ({
+          ...prev,
+          layers: prev.layers.map((l) => {
+            const p = patchMap.get(l.id);
+            return p ? { ...l, ...p } : l;
+          }),
+        }),
+        true
+      );
+    }
+  }, [mutateSheet]);
+
+  // Enter Free Transform (Ctrl+T) with tight non-transparent pixel bounds check on raster layers
+  const handleEnterFreeTransform = useCallback(() => {
+    const cur = latestSheetRef.current;
+    if (!transformCancelSnapshotRef.current) {
+      transformCancelSnapshotRef.current = cur;
+    }
+    setTool('transform');
+
+    const selIds = selectedLayerIds;
+    if (selIds.length === 0) return;
+
+    // Fast non-blocking tight alpha trim on raster/merged layers so Ctrl+T hugs visible pixels strictly
+    const candidates = cur.layers.filter(
+      (l) =>
+        selIds.includes(l.id) &&
+        l.type === 'image' &&
+        !l.locked &&
+        !l.isSmartObject &&
+        !l.isShapeLayer &&
+        !l.hasLayerMask &&
+        !l.isClippingMask &&
+        Math.abs(l.rotation || 0) < 0.01 &&
+        Boolean(l.imageSrc)
+    );
+    if (candidates.length === 0) return;
+
+    void (async () => {
+      const patches = new Map<string, Partial<AlbumLayer>>();
+      await Promise.all(
+        candidates.map(async (layer) => {
+          const src = layer.imageSrc!;
+          const img = await new Promise<HTMLImageElement | null>((resolve) => {
+            const el = new Image();
+            if (!src.startsWith('blob:') && !src.startsWith('data:')) el.crossOrigin = 'anonymous';
+            el.onload = () => resolve(el);
+            el.onerror = () => resolve(null);
+            el.src = src;
+          });
+          if (!img || img.naturalWidth < 4 || img.naturalHeight < 4) return;
+          const cw = img.naturalWidth;
+          const ch = img.naturalHeight;
+          const scanC = document.createElement('canvas');
+          scanC.width = cw;
+          scanC.height = ch;
+          const sctx = scanC.getContext('2d', { willReadFrequently: true });
+          if (!sctx) return;
+          sctx.drawImage(img, 0, 0);
+          let imgData: ImageData;
+          try {
+            imgData = sctx.getImageData(0, 0, cw, ch);
+          } catch {
+            return;
+          }
+          const d = imgData.data;
+          let minX = cw,
+            minY = ch,
+            maxX = -1,
+            maxY = -1;
+          for (let y = 0; y < ch; y++) {
+            const row = y * cw * 4;
+            for (let x = 0; x < cw; x++) {
+              if (d[row + x * 4 + 3] > 0) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
+            }
+          }
+          if (maxX < minX || maxY < minY) return;
+          const tightW = maxX - minX + 1;
+          const tightH = maxY - minY + 1;
+          // Only trim when there is meaningful transparent padding (>= 2px margin)
+          if (minX <= 1 && minY <= 1 && tightW >= cw - 2 && tightH >= ch - 2) return;
+          const trimC = document.createElement('canvas');
+          trimC.width = tightW;
+          trimC.height = tightH;
+          const tctx = trimC.getContext('2d');
+          if (!tctx) return;
+          tctx.drawImage(scanC, minX, minY, tightW, tightH, 0, 0, tightW, tightH);
+          const scaleX = layer.width / Math.max(1, cw);
+          const scaleY = layer.height / Math.max(1, ch);
+          const nextX = Math.round(layer.x + minX * scaleX);
+          const nextY = Math.round(layer.y + minY * scaleY);
+          const nextW = Math.max(4, Math.round(tightW * scaleX));
+          const nextH = Math.max(4, Math.round(tightH * scaleY));
+          const trimmedUrl = trimC.toDataURL('image/png');
+          patches.set(layer.id, {
+            x: nextX,
+            y: nextY,
+            width: nextW,
+            height: nextH,
+            imageSrc: trimmedUrl,
+            nativeSrc: trimmedUrl,
+            naturalWidth: tightW,
+            naturalHeight: tightH,
+          });
+        })
+      );
+
+      if (patches.size > 0 && latestSheetRef.current) {
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: prev.layers.map((l) => {
+              const p = patches.get(l.id);
+              return p ? { ...l, ...p } : l;
+            }),
+          }),
+          false
+        );
+      }
+    })();
+  }, [mutateSheet, selectedLayerIds]);
 
   // Photoshop-style Patch Tool (J): blends clean source pixels into selected loop with soft feather
   const handleApplyPatchTransfer = useCallback(
@@ -1884,9 +2835,13 @@ export default function App() {
       const layer = latestSheetRef.current.layers.find((l) => l.id === layerId);
       if (!layer || targetPoints.length < 3) return;
       const isClip = layer.type === 'clip_box' && Boolean(layer.clippedPhoto);
-      const srcUrl = isClip
-        ? layer.clippedPhoto!.pfixPreviewSrc || layer.clippedPhoto!.src
-        : layer.pfixPreviewSrc || layer.imageSrc;
+      const soKey = isClip ? layer.clippedPhoto!.smartObjectKey : layer.smartObjectKey;
+      const soEntry = getSmartObjectBuffer(soKey);
+      const srcUrl =
+        soEntry?.objectUrl ||
+        (isClip
+          ? layer.clippedPhoto!.nativeSrc || layer.clippedPhoto!.pfixOriginalSrc || layer.clippedPhoto!.src
+          : layer.nativeSrc || layer.pfixOriginalSrc || layer.imageSrc);
       if (!srcUrl) return;
 
       const img = await new Promise<HTMLImageElement | null>((resolve) => {
@@ -1924,10 +2879,9 @@ export default function App() {
           })()
         : { x: layer.x, y: layer.y, width: layer.width, height: layer.height };
 
-      const maxDim = 1800;
-      const outScale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight));
-      const cw = Math.max(4, Math.round(img.naturalWidth * outScale));
-      const ch = Math.max(4, Math.round(img.naturalHeight * outScale));
+      // TRUE NATIVE RESOLUTION: zero downscaling cap so zooming 200%-800% remains razor-sharp!
+      const cw = Math.max(4, img.naturalWidth);
+      const ch = Math.max(4, img.naturalHeight);
 
       const toImgX = (lx: number) => ((lx - sheetRect.x) / Math.max(1, sheetRect.width)) * cw;
       const toImgY = (ly: number) => ((ly - sheetRect.y) / Math.max(1, sheetRect.height)) * ch;
@@ -1939,19 +2893,25 @@ export default function App() {
       baseCanvas.height = ch;
       const bctx = baseCanvas.getContext('2d');
       if (!bctx) return;
+      bctx.imageSmoothingEnabled = true;
+      bctx.imageSmoothingQuality = 'high';
       bctx.drawImage(img, 0, 0, cw, ch);
 
       const featherPx =
         selectionFeather > 0
           ? Math.max(
               1,
-              Math.min(180, selectionFeather * (cw / Math.max(1, sheetRect.width)))
+              Math.min(240, selectionFeather * (cw / Math.max(1, sheetRect.width)))
             )
-          : Math.max(3, Math.min(20, Math.round(Math.min(cw, ch) * 0.015)));
+          : Math.max(3, Math.min(28, Math.round(Math.min(cw, ch) * 0.015)));
 
-      // Multi-band luminance-matched seamless blending (high-pass texture + low-freq lighting match!)
-      applySeamlessPatchBlend(baseCanvas, targetPoints, toImgX, toImgY, dxPx, dyPx, featherPx);
-      const patchedUrl = baseCanvas.toDataURL('image/png');
+      // Off-main-thread Web Worker Poisson-Jacobi seamless blending on tight padded bbox!
+      await applySeamlessPatchBlendAsync(baseCanvas, targetPoints, toImgX, toImgY, dxPx, dyPx, featherPx);
+
+      let patchedUrl = '';
+      const targetSoKey = soKey || `patch:${layerId}:${isClip ? 'clip' : 'img'}`;
+      const savedEntry = await commitCanvasToSmartObjectBuffer(targetSoKey, baseCanvas);
+      patchedUrl = savedEntry.url;
 
       mutateSheet(
         (prev) => ({
@@ -1964,6 +2924,8 @@ export default function App() {
                 clippedPhoto: {
                   ...l.clippedPhoto,
                   src: patchedUrl,
+                  nativeSrc: patchedUrl,
+                  smartObjectKey: targetSoKey,
                   pfixOriginalSrc: patchedUrl,
                   pfixPreviewSrc: undefined,
                 },
@@ -1972,6 +2934,8 @@ export default function App() {
             return {
               ...l,
               imageSrc: patchedUrl,
+              nativeSrc: patchedUrl,
+              smartObjectKey: targetSoKey,
               pfixOriginalSrc: patchedUrl,
               pfixPreviewSrc: undefined,
             };
@@ -1981,21 +2945,297 @@ export default function App() {
       );
       pushToast(
         selectionFeather > 0
-          ? `Applied Patch heal transfer (feather ${selectionFeather}px · Ctrl+Z to undo).`
-          : 'Applied Patch heal transfer (Ctrl+Z to undo).',
+          ? `Applied full-res Patch heal (${cw}×${ch}px · feather ${selectionFeather}px).`
+          : `Applied full-res Patch heal (${cw}×${ch}px · Ctrl+Z to undo).`,
         'success'
       );
     },
     [mutateSheet, pushToast, selectionFeather]
   );
 
-  // Photoshop-style Alt+Backspace: fills active Lasso selection with Foreground Color
-  const handleFillSelectionWithForeground = useCallback(async () => {
-    if (!selectionPath || selectionPath.length < 3) return;
-    const fgColor = brushSettings.color || '#000000';
+  const handleApplySpotHeal = useCallback(
+    async (
+      layerId: string,
+      strokePoints: Array<{ x: number; y: number }>,
+      radiusLogicalPx: number
+    ) => {
+      if (!strokePoints.length) return;
+      const curSheet = latestSheetRef.current;
+      const target = curSheet.layers.find((l) => l.id === layerId);
+      if (!target || target.locked || target.type === 'background') return;
+      const isClip = target.type === 'clip_box' && Boolean(target.clippedPhoto);
+      const srcUrl = isClip
+        ? target.clippedPhoto!.nativeSrc || target.clippedPhoto!.pfixOriginalSrc || target.clippedPhoto!.src
+        : target.nativeSrc || target.pfixOriginalSrc || target.imageSrc;
+      if (!srcUrl) return;
+      const soKey = isClip ? target.clippedPhoto!.smartObjectKey : target.smartObjectKey;
+      const sheetRect = isClip
+        ? target.clippedPhoto!.lockedRect ||
+          (() => {
+            const f = computeFittedImageRect(
+              target.clippedPhoto!.naturalWidth || target.width,
+              target.clippedPhoto!.naturalHeight || target.height,
+              target.width,
+              target.height,
+              target.clippedPhoto!.fitMode,
+              target.clippedPhoto!.scale,
+              target.clippedPhoto!.panX,
+              target.clippedPhoto!.panY
+            );
+            return { x: target.x + f.offsetX, y: target.y + f.offsetY, width: f.drawW, height: f.drawH };
+          })()
+        : { x: target.x, y: target.y, width: target.width, height: target.height };
+
+      const img = await new Promise<HTMLImageElement | null>((resolve) => {
+        const el = new Image();
+        if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) el.crossOrigin = 'anonymous';
+        el.onload = () => resolve(el);
+        el.onerror = () => resolve(null);
+        el.src = srcUrl;
+      });
+      if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
+
+      const cw = img.naturalWidth;
+      const ch = img.naturalHeight;
+      const baseCanvas = document.createElement('canvas');
+      baseCanvas.width = cw;
+      baseCanvas.height = ch;
+      const bctx = baseCanvas.getContext('2d');
+      if (!bctx) return;
+      bctx.drawImage(img, 0, 0, cw, ch);
+
+      const scaleX = cw / Math.max(1, sheetRect.width);
+      const scaleY = ch / Math.max(1, sheetRect.height);
+      const imgPts = strokePoints.map((p) => ({
+        x: (p.x - sheetRect.x) * scaleX,
+        y: (p.y - sheetRect.y) * scaleY,
+      }));
+      const radiusPx = Math.max(4, radiusLogicalPx * ((scaleX + scaleY) / 2));
+
+      await applySpotHealBlend(baseCanvas, imgPts, radiusPx);
+
+      const targetSoKey = soKey || `spot:${layerId}:${isClip ? 'clip' : 'img'}`;
+      const savedEntry = await commitCanvasToSmartObjectBuffer(targetSoKey, baseCanvas);
+      const healedUrl = savedEntry.url;
+
+      mutateSheet(
+        (prev) => ({
+          ...prev,
+          layers: prev.layers.map((l) => {
+            if (l.id !== layerId) return l;
+            if (isClip && l.clippedPhoto) {
+              return {
+                ...l,
+                clippedPhoto: {
+                  ...l.clippedPhoto,
+                  src: healedUrl,
+                  nativeSrc: healedUrl,
+                  smartObjectKey: targetSoKey,
+                  pfixOriginalSrc: healedUrl,
+                  pfixPreviewSrc: undefined,
+                },
+              };
+            }
+            return {
+              ...l,
+              imageSrc: healedUrl,
+              nativeSrc: healedUrl,
+              smartObjectKey: targetSoKey,
+              pfixOriginalSrc: healedUrl,
+              pfixPreviewSrc: undefined,
+            };
+          }),
+        }),
+        true
+      );
+      pushToast('Spot healed seamlessly.', 'success');
+    },
+    [mutateSheet, pushToast]
+  );
+
+  // Photoshop-style Alt+Backspace (Foreground) & Ctrl+Backspace (Background) — works WITH or WITHOUT selection!
+  const handleFillSelectionWithForeground = useCallback(async (overrideColor?: string) => {
+    const activePts =
+      selectionPath && selectionPath.length >= 3
+        ? selectionPath
+        : activeSelectionMask?.paths[0]?.points;
+    const hasSel = Boolean(activePts && activePts.length >= 3);
+    const fgColor = overrideColor || brushSettings.color || '#000000';
     const curSheet = latestSheetRef.current;
     const primaryId = selectedLayerIds[selectedLayerIds.length - 1] || null;
     const target = primaryId ? curSheet.layers.find((l) => l.id === primaryId) : null;
+
+    // If NO selection exists, fill the entire active mask or entire active layer (respecting transparent lock)!
+    if (!hasSel) {
+      if (!target || target.locked) return;
+      if (target.type !== 'background' && activeEditTarget === 'mask') {
+        const mw = Math.max(4, Math.round(target.width));
+        const mh = Math.max(4, Math.round(target.height));
+        const mc = document.createElement('canvas');
+        mc.width = mw;
+        mc.height = mh;
+        const mctx = mc.getContext('2d');
+        if (mctx) {
+          const hex = fgColor.replace('#', '');
+          const rv = parseInt(hex.slice(0, 2) || '00', 16) || 0;
+          const gv = parseInt(hex.slice(2, 4) || '00', 16) || 0;
+          const bv = parseInt(hex.slice(4, 6) || '00', 16) || 0;
+          const lum = Math.round(0.299 * rv + 0.587 * gv + 0.114 * bv);
+          mctx.fillStyle = `rgb(${lum},${lum},${lum})`;
+          mctx.fillRect(0, 0, mw, mh);
+          const nextMaskUrl = mc.toDataURL('image/png');
+          mutateSheet(
+            (prev) => ({
+              ...prev,
+              layers: prev.layers.map((l) =>
+                l.id === target.id
+                  ? { ...l, hasLayerMask: true, layerMaskEnabled: true, layerMaskSrc: nextMaskUrl }
+                  : l
+              ),
+            }),
+            true
+          );
+          handleLiveMaskThumb(target.id, nextMaskUrl);
+          pushToast(`Filled entire mask with grayscale ${lum}.`, 'success');
+        }
+        return;
+      }
+
+      if (target.type === 'background') {
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: prev.layers.map((l) =>
+              l.id === target.id ? { ...l, bgColor: fgColor, bgModified: true } : l
+            ),
+          }),
+          true
+        );
+        pushToast(`Filled background with ${fgColor.toUpperCase()}.`, 'success');
+        return;
+      }
+
+      const isClip = target.type === 'clip_box' && Boolean(target.clippedPhoto);
+      const srcUrl = isClip
+        ? target.clippedPhoto!.pfixPreviewSrc || target.clippedPhoto!.src
+        : target.pfixPreviewSrc || target.imageSrc;
+      const cw = Math.max(4, Math.min(1800, Math.round(target.width)));
+      const ch = Math.max(4, Math.min(1800, Math.round(target.height)));
+      const fc = document.createElement('canvas');
+      fc.width = cw;
+      fc.height = ch;
+      const fctx = fc.getContext('2d');
+      if (fctx) {
+        if (target.lockFlags?.transparent && srcUrl) {
+          const el = await new Promise<HTMLImageElement | null>((resolve) => {
+            const img = new Image();
+            if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) {
+              img.crossOrigin = 'anonymous';
+            }
+            img.onload = () => resolve(img);
+            img.onerror = () => resolve(null);
+            img.src = srcUrl;
+          });
+          if (el) {
+            fctx.drawImage(el, 0, 0, cw, ch);
+            fctx.globalCompositeOperation = 'source-atop';
+          }
+        }
+        fctx.fillStyle = fgColor;
+        fctx.fillRect(0, 0, cw, ch);
+        const filledUrl = fc.toDataURL('image/png');
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: prev.layers.map((l) => {
+              if (l.id !== target.id) return l;
+              if (isClip && l.clippedPhoto) {
+                return {
+                  ...l,
+                  clippedPhoto: {
+                    ...l.clippedPhoto,
+                    src: filledUrl,
+                    pfixOriginalSrc: filledUrl,
+                    pfixPreviewSrc: undefined,
+                  },
+                };
+              }
+              return {
+                ...l,
+                imageSrc: filledUrl,
+                pfixOriginalSrc: filledUrl,
+                pfixPreviewSrc: undefined,
+              };
+            }),
+          }),
+          true
+        );
+        pushToast(`Filled "${target.name}" with ${fgColor.toUpperCase()} (Ctrl+Z to undo).`, 'success');
+      }
+      return;
+    }
+
+    if (!activePts || activePts.length < 3) return;
+
+    // MASK-TARGET FILL: When editing Layer Mask, fill grayscale luminance (White=255 reveal, Black=0 hide)
+    // strictly clipped inside the active selection — NEVER alter RGB image pixels!
+    if (target && !target.locked && target.type !== 'background' && activeEditTarget === 'mask') {
+      const mw = Math.max(4, Math.round(target.width));
+      const mh = Math.max(4, Math.round(target.height));
+      const mc = document.createElement('canvas');
+      mc.width = mw;
+      mc.height = mh;
+      const mctx = mc.getContext('2d');
+      if (mctx) {
+        mctx.fillStyle = target.layerMaskInverted ? '#000000' : '#ffffff';
+        mctx.fillRect(0, 0, mw, mh);
+        if (target.layerMaskSrc) {
+          const prevImg = await new Promise<HTMLImageElement | null>((resolve) => {
+            const el = new Image();
+            el.onload = () => resolve(el);
+            el.onerror = () => resolve(null);
+            el.src = target.layerMaskSrc!;
+          });
+          if (prevImg) mctx.drawImage(prevImg, 0, 0, mw, mh);
+        }
+        // Convert foreground color to exact grayscale mask value
+        const hex = fgColor.replace('#', '');
+        const rv = parseInt(hex.slice(0, 2) || '00', 16) || 0;
+        const gv = parseInt(hex.slice(2, 4) || '00', 16) || 0;
+        const bv = parseInt(hex.slice(4, 6) || '00', 16) || 0;
+        const lum = Math.round(0.299 * rv + 0.587 * gv + 0.114 * bv);
+        mctx.save();
+        if (selectionFeather > 0) {
+          mctx.filter = `blur(${Math.max(0.5, selectionFeather).toFixed(1)}px)`;
+        }
+        mctx.fillStyle = `rgb(${lum},${lum},${lum})`;
+        mctx.beginPath();
+        activePts.forEach((p, i) => {
+          const lx = p.x - target.x;
+          const ly = p.y - target.y;
+          if (i === 0) mctx.moveTo(lx, ly);
+          else mctx.lineTo(lx, ly);
+        });
+        mctx.closePath();
+        mctx.fill();
+        mctx.restore();
+        const nextMaskUrl = mc.toDataURL('image/png');
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: prev.layers.map((l) =>
+              l.id === target.id
+                ? { ...l, hasLayerMask: true, layerMaskEnabled: true, layerMaskSrc: nextMaskUrl }
+                : l
+            ),
+          }),
+          true
+        );
+        handleLiveMaskThumb(target.id, nextMaskUrl);
+        pushToast(`Filled mask selection with grayscale ${lum}.`, 'success');
+      }
+      return;
+    }
 
     // Editable raster photo/image layer → paint directly inside the layer pixels (undoable!)
     if (
@@ -2070,7 +3310,7 @@ export default function App() {
               mctx.filter = `blur(${featherPx.toFixed(1)}px)`;
               mctx.fillStyle = '#ffffff';
               mctx.beginPath();
-              selectionPath.forEach((p, i) => {
+              activePts.forEach((p, i) => {
                 const px = ((p.x - sheetRect.x) / Math.max(1, sheetRect.width)) * cw;
                 const py = ((p.y - sheetRect.y) / Math.max(1, sheetRect.height)) * ch;
                 if (i === 0) mctx.moveTo(px, py);
@@ -2090,7 +3330,7 @@ export default function App() {
             ctx.save();
             ctx.fillStyle = fgColor;
             ctx.beginPath();
-            selectionPath.forEach((p, i) => {
+            activePts.forEach((p, i) => {
               const px = ((p.x - sheetRect.x) / Math.max(1, sheetRect.width)) * cw;
               const py = ((p.y - sheetRect.y) / Math.max(1, sheetRect.height)) * ch;
               if (i === 0) ctx.moveTo(px, py);
@@ -2144,7 +3384,7 @@ export default function App() {
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
-    for (const p of selectionPath) {
+    for (const p of activePts) {
       if (p.x < minX) minX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.x > maxX) maxX = p.x;
@@ -2171,7 +3411,7 @@ export default function App() {
       mctx.filter = `blur(${selectionFeather.toFixed(1)}px)`;
       mctx.fillStyle = '#ffffff';
       mctx.beginPath();
-      selectionPath.forEach((p, i) => {
+      activePts.forEach((p, i) => {
         if (i === 0) mctx.moveTo(p.x - x, p.y - y);
         else mctx.lineTo(p.x - x, p.y - y);
       });
@@ -2187,7 +3427,7 @@ export default function App() {
     } else {
       ctx.fillStyle = fgColor;
       ctx.beginPath();
-      selectionPath.forEach((p, i) => {
+      activePts.forEach((p, i) => {
         if (i === 0) ctx.moveTo(p.x - x, p.y - y);
         else ctx.lineTo(p.x - x, p.y - y);
       });
@@ -2230,7 +3470,164 @@ export default function App() {
         : `Filled selection with ${fgColor.toUpperCase()} on new layer.`,
       'success'
     );
-  }, [brushSettings.color, mutateSheet, pushToast, selectedLayerIds, selectionFeather, selectionPath]);
+  }, [activeEditTarget, activeSelectionMask, brushSettings.color, handleLiveMaskThumb, mutateSheet, pushToast, selectedLayerIds, selectionFeather, selectionPath]);
+
+  // Apply Imagenomic Portraiture-grade Skin FIX non-destructively (with Ctrl+Z undo)
+  const handleApplySkinFix = useCallback(
+    async (settings: SkinFixSettings) => {
+      const curSheet = latestSheetRef.current;
+      const primaryId = selectedLayerIds[selectedLayerIds.length - 1] || null;
+      const target = primaryId ? curSheet.layers.find((l) => l.id === primaryId) : null;
+      if (!target || target.locked) {
+        pushToast('Select an unlocked photo layer first for Skin FIX.', 'warning');
+        return;
+      }
+      const isClip = target.type === 'clip_box' && Boolean(target.clippedPhoto);
+      const srcUrl = isClip
+        ? target.clippedPhoto!.pfixOriginalSrc || target.clippedPhoto!.src
+        : target.pfixOriginalSrc || target.imageSrc;
+      if (!srcUrl) {
+        pushToast('Skin FIX works on photo or raster image layers.', 'warning');
+        return;
+      }
+      setPFixBusy(true);
+      try {
+        const img = await new Promise<HTMLImageElement | null>((resolve) => {
+          const el = new Image();
+          if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) {
+            el.crossOrigin = 'anonymous';
+          }
+          el.onload = () => resolve(el);
+          el.onerror = () => resolve(null);
+          el.src = srcUrl;
+        });
+        if (!img || img.naturalWidth <= 0) {
+          pushToast('Could not read target photo for Skin FIX.', 'error');
+          return;
+        }
+        const outCanvas = applySkinFixToCanvas(img, settings, 1800);
+        const outUrl = outCanvas.toDataURL('image/png');
+        mutateSheet(
+          (prev) => ({
+            ...prev,
+            layers: prev.layers.map((l) => {
+              if (l.id !== target.id) return l;
+              if (isClip && l.clippedPhoto) {
+                return {
+                  ...l,
+                  clippedPhoto: {
+                    ...l.clippedPhoto,
+                    pfixPreviewSrc: settings.showMask ? outUrl : undefined,
+                    src: settings.showMask ? l.clippedPhoto.src : outUrl,
+                  },
+                };
+              }
+              return {
+                ...l,
+                pfixPreviewSrc: settings.showMask ? outUrl : undefined,
+                imageSrc: settings.showMask ? l.imageSrc : outUrl,
+              };
+            }),
+          }),
+          !settings.showMask
+        );
+        pushToast(
+          settings.showMask
+            ? 'Skin FIX mask preview active (Cyan = skin, Red = protected).'
+            : 'Applied Skin FIX retouching (Ctrl+Z to undo).',
+          'success'
+        );
+      } finally {
+        setPFixBusy(false);
+      }
+    },
+    [mutateSheet, pushToast, selectedLayerIds]
+  );
+
+  // Automatic Select Subject using foreground border contrast extraction on active layer
+  const handleSelectSubject = useCallback(async () => {
+    const curSheet = latestSheetRef.current;
+    const primaryId = selectedLayerIds[selectedLayerIds.length - 1] || null;
+    const target = primaryId ? curSheet.layers.find((l) => l.id === primaryId) : null;
+    if (!target) {
+      pushToast('Select a photo layer first to run Select Subject.', 'info');
+      return;
+    }
+    const isClip = target.type === 'clip_box' && Boolean(target.clippedPhoto);
+    const srcUrl = isClip
+      ? target.clippedPhoto!.pfixPreviewSrc || target.clippedPhoto!.src
+      : target.pfixPreviewSrc || target.imageSrc;
+    if (!srcUrl) {
+      pushToast('Select Subject requires a photo or raster layer.', 'info');
+      return;
+    }
+    const img = await new Promise<HTMLImageElement | null>((resolve) => {
+      const el = new Image();
+      if (!srcUrl.startsWith('blob:') && !srcUrl.startsWith('data:')) {
+        el.crossOrigin = 'anonymous';
+      }
+      el.onload = () => resolve(el);
+      el.onerror = () => resolve(null);
+      el.src = srcUrl;
+    });
+    if (!img || img.naturalWidth <= 0) return;
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    c.getContext('2d')?.drawImage(img, 0, 0);
+    const layerRect = { x: target.x, y: target.y, width: target.width, height: target.height };
+    const poly = selectObjectInRect(c, layerRect, layerRect);
+    if (poly.length >= 3) {
+      setSelectionPath(poly);
+      setActiveSelectionMask({ paths: [{ op: 'add', kind: 'freehand', points: poly }], feather: selectionFeather });
+      pushToast('Subject selected (marching ants active).', 'success');
+    } else {
+      pushToast('Could not isolate a distinct subject on this layer.', 'warning');
+    }
+  }, [pushToast, selectedLayerIds]);
+
+  // Shape Tool Suite (U): creates a crisp clipping-ready vector shape layer sized strictly to drawn bounds
+  const handleCreateShapeLayer = useCallback(
+    (rect: { x: number; y: number; width: number; height: number }, opts: ShapeToolOptions) => {
+      const w = Math.max(8, Math.round(rect.width));
+      const h = Math.max(8, Math.round(rect.height));
+      const x = Math.round(rect.x);
+      const y = Math.round(rect.y);
+      const imgUrl = renderShapeToDataUrl(w, h, opts);
+      if (!imgUrl) return;
+      const newId = `shape-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const shapeLayer: AlbumLayer = {
+        id: newId,
+        name: `Shape (${opts.kind.replace('_', ' ')})`,
+        type: 'image',
+        x,
+        y,
+        width: w,
+        height: h,
+        ...DEFAULT_LAYER_STYLE,
+        opacity: 100,
+        blendMode: 'normal',
+        visible: true,
+        imageSrc: imgUrl,
+        naturalWidth: w,
+        naturalHeight: h,
+        isShapeLayer: true,
+        shapeKind: opts.kind,
+        shapeOptions: { ...opts },
+      };
+      mutateSheet(
+        (prev) => ({
+          ...prev,
+          layers: insertAboveSelected(prev.layers, [shapeLayer], primarySelectedLayerId),
+        }),
+        true
+      );
+      setSelectedLayerIds([newId]);
+      setSelectedClipTarget('slot');
+      pushToast(`Created ${shapeLayer.name} (clip photos above with Ctrl+Alt+G).`, 'success');
+    },
+    [mutateSheet, primarySelectedLayerId, pushToast]
+  );
 
   // Double-click any photo in bottom filmstrip -> clip by width uncropped into selected layer!
   const handleDoubleClickPhoto = useCallback(
@@ -2362,6 +3759,16 @@ export default function App() {
                     flipX: false,
                     flipY: false,
                     isSmartObject: clipAsSmartObject,
+                    nativeSrc: photo.src,
+                    smartObjectData: clipAsSmartObject
+                      ? createInitialSmartDoc(
+                          photo.name,
+                          photo.src,
+                          photo.width,
+                          photo.height,
+                          prev.spec.dpi
+                        )
+                      : undefined,
                     fitMode: 'cover',
                   },
                 }
@@ -2391,6 +3798,7 @@ export default function App() {
                       photoId: `ext-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                       photoName: name || 'Dropped Image',
                       src,
+                      nativeSrc: src,
                       naturalWidth: natW,
                       naturalHeight: natH,
                       scale: 1,
@@ -2399,6 +3807,9 @@ export default function App() {
                       flipX: false,
                       flipY: false,
                       isSmartObject: clipAsSmartObject,
+                      smartObjectData: clipAsSmartObject
+                        ? createInitialSmartDoc(name || 'Dropped Image', src, natW, natH, prev.spec.dpi)
+                        : undefined,
                       fitMode: 'cover',
                     },
                   }
@@ -2410,7 +3821,14 @@ export default function App() {
         setSelectedLayerIds([slotId]);
         pushToast(`Clipped ${name || 'image'} into slot`, 'success');
       };
-      img.onload = () => applyClip(img.naturalWidth || 1200, img.naturalHeight || 800);
+      img.onload = async () => {
+        try {
+          if (typeof img.decode === 'function') await img.decode();
+        } catch {
+          // ignore decode hint error
+        }
+        applyClip(img.naturalWidth || 1200, img.naturalHeight || 800);
+      };
       img.onerror = () => applyClip(1200, 800);
       img.src = src;
     },
@@ -2421,6 +3839,72 @@ export default function App() {
     (photoId: string, x: number, y: number) => {
       const photo = photosById.get(photoId);
       if (!photo) return;
+      const curLayers = latestSheetRef.current.layers;
+      // Reactive RAPID_CLIP_BOX / RAPID_CLIP_BOX_V container hit-test (top-to-bottom)
+      const clipTargetIdx = (() => {
+        for (let i = curLayers.length - 1; i >= 0; i--) {
+          const l = curLayers[i];
+          if (!l.visible || l.locked || l.type === 'background') continue;
+          if (!l.isClipContainer && !isDynamicClipBoxName(l.name)) continue;
+          if (x >= l.x && x <= l.x + l.width && y >= l.y && y <= l.y + l.height) {
+            return i;
+          }
+        }
+        return -1;
+      })();
+
+      if (clipTargetIdx >= 0) {
+        const container = curLayers[clipTargetIdx];
+        const fitted = computeFittedImageRect(
+          photo.width,
+          photo.height,
+          container.width,
+          container.height,
+          'cover',
+          1,
+          0,
+          0
+        );
+        const clippedLayer: AlbumLayer = {
+          id: `img-clip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          name: photo.name,
+          type: 'image',
+          x: Math.round(container.x + fitted.offsetX),
+          y: Math.round(container.y + fitted.offsetY),
+          width: Math.max(4, Math.round(fitted.drawW)),
+          height: Math.max(4, Math.round(fitted.drawH)),
+          ...DEFAULT_LAYER_STYLE,
+          isClippingMask: true,
+          imageSrc: photo.src,
+          nativeSrc: photo.src,
+          sourcePhotoId: photo.id,
+          naturalWidth: photo.width,
+          naturalHeight: photo.height,
+          isSmartObject: clipAsSmartObject,
+          smartObjectData: clipAsSmartObject
+            ? createInitialSmartDoc(
+                photo.name,
+                photo.src,
+                photo.width,
+                photo.height,
+                latestSheetRef.current.spec.dpi
+              )
+            : undefined,
+        };
+        mutateSheet((prev) => {
+          const idx = prev.layers.findIndex((l) => l.id === container.id);
+          if (idx === -1) return prev;
+          const next = [...prev.layers];
+          next.splice(idx + 1, 0, clippedLayer);
+          return { ...prev, layers: next };
+        }, true);
+        setSelectedLayerIds([clippedLayer.id]);
+        setSelectedClipTarget('slot');
+        setActiveEditTarget('layer');
+        pushToast(`Auto-clipped "${photo.name}" into "${container.name}"`, 'success');
+        return;
+      }
+
       const w = photo.isPortrait ? 240 : 340;
       const h = Math.round(w * (photo.height / Math.max(1, photo.width)));
       const newLayer: AlbumLayer = {
@@ -2433,10 +3917,20 @@ export default function App() {
         height: h,
         ...DEFAULT_LAYER_STYLE,
         imageSrc: photo.src,
+        nativeSrc: photo.src,
         sourcePhotoId: photo.id,
         naturalWidth: photo.width,
         naturalHeight: photo.height,
         isSmartObject: clipAsSmartObject,
+        smartObjectData: clipAsSmartObject
+          ? createInitialSmartDoc(
+              photo.name,
+              photo.src,
+              photo.width,
+              photo.height,
+              latestSheetRef.current.spec.dpi
+            )
+          : undefined,
       };
       mutateSheet(
         (prev) => ({
@@ -2447,8 +3941,9 @@ export default function App() {
       );
       setSelectedLayerIds([newLayer.id]);
       setSelectedClipTarget('slot');
+      setActiveEditTarget('layer');
     },
-    [clipAsSmartObject, mutateSheet, photosById, primarySelectedLayerId]
+    [clipAsSmartObject, mutateSheet, photosById, primarySelectedLayerId, pushToast]
   );
 
   // Drop or paste any image directly from browser or OS (transparent PNG/JPG/WebP, ZERO bg color added!)
@@ -2457,12 +3952,78 @@ export default function App() {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       const insert = (natW: number, natH: number) => {
+        const cx = x ?? latestSheetRef.current.spec.workWidth / 2;
+        const cy = y ?? latestSheetRef.current.spec.workHeight / 2;
+        const curLayers = latestSheetRef.current.layers;
+
+        // Reactive RAPID_CLIP_BOX / RAPID_CLIP_BOX_V container hit-test on external image drops
+        if (x !== undefined && y !== undefined) {
+          let hitContainer: AlbumLayer | null = null;
+          for (let i = curLayers.length - 1; i >= 0; i--) {
+            const l = curLayers[i];
+            if (!l.visible || l.locked || l.type === 'background') continue;
+            if (!l.isClipContainer && !isDynamicClipBoxName(l.name)) continue;
+            if (x >= l.x && x <= l.x + l.width && y >= l.y && y <= l.y + l.height) {
+              hitContainer = l;
+              break;
+            }
+          }
+          if (hitContainer) {
+            const fitted = computeFittedImageRect(
+              natW,
+              natH,
+              hitContainer.width,
+              hitContainer.height,
+              'cover',
+              1,
+              0,
+              0
+            );
+            const clippedLayer: AlbumLayer = {
+              id: `ext-clip-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              name: name || 'Dropped Image',
+              type: 'image',
+              x: Math.round(hitContainer.x + fitted.offsetX),
+              y: Math.round(hitContainer.y + fitted.offsetY),
+              width: Math.max(4, Math.round(fitted.drawW)),
+              height: Math.max(4, Math.round(fitted.drawH)),
+              ...DEFAULT_LAYER_STYLE,
+              isClippingMask: true,
+              imageSrc: src,
+              nativeSrc: src,
+              naturalWidth: natW,
+              naturalHeight: natH,
+              isSmartObject: clipAsSmartObject,
+              smartObjectData: clipAsSmartObject
+                ? createInitialSmartDoc(
+                    name || 'Dropped Image',
+                    src,
+                    natW,
+                    natH,
+                    latestSheetRef.current.spec.dpi
+                  )
+                : undefined,
+            };
+            const targetId = hitContainer.id;
+            mutateSheet((prev) => {
+              const idx = prev.layers.findIndex((l) => l.id === targetId);
+              if (idx === -1) return prev;
+              const next = [...prev.layers];
+              next.splice(idx + 1, 0, clippedLayer);
+              return { ...prev, layers: next };
+            }, true);
+            setSelectedLayerIds([clippedLayer.id]);
+            setSelectedClipTarget('slot');
+            setActiveEditTarget('layer');
+            pushToast(`Auto-clipped "${name}" into "${hitContainer.name}"`, 'success');
+            return;
+          }
+        }
+
         const aspect = natW / Math.max(1, natH);
         const maxSide = 440;
         const w = aspect >= 1 ? maxSide : Math.round(maxSide * aspect);
         const h = aspect >= 1 ? Math.round(maxSide / aspect) : maxSide;
-        const cx = x ?? latestSheetRef.current.spec.workWidth / 2;
-        const cy = y ?? latestSheetRef.current.spec.workHeight / 2;
         const newLayer: AlbumLayer = {
           id: `ext-img-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           name: name || 'Dropped Image',
@@ -2473,9 +4034,19 @@ export default function App() {
           height: Math.max(40, h),
           ...DEFAULT_LAYER_STYLE,
           imageSrc: src,
+          nativeSrc: src,
           naturalWidth: natW,
           naturalHeight: natH,
           isSmartObject: clipAsSmartObject,
+          smartObjectData: clipAsSmartObject
+            ? createInitialSmartDoc(
+                name || 'Dropped Image',
+                src,
+                natW,
+                natH,
+                latestSheetRef.current.spec.dpi
+              )
+            : undefined,
         };
         mutateSheet(
           (prev) => ({
@@ -2486,9 +4057,17 @@ export default function App() {
         );
         setSelectedLayerIds([newLayer.id]);
         setSelectedClipTarget('slot');
-        pushToast(`Added "${name}" (original transparency kept)`, 'success');
+        setActiveEditTarget('layer');
+        pushToast(`Added "${name}" as Smart Object (original transparency kept)`, 'success');
       };
-      img.onload = () => insert(img.naturalWidth || 400, img.naturalHeight || 300);
+      img.onload = async () => {
+        try {
+          if (typeof img.decode === 'function') await img.decode();
+        } catch {
+          // ignore decode hint error
+        }
+        insert(img.naturalWidth || 400, img.naturalHeight || 300);
+      };
       img.onerror = () => insert(400, 300);
       img.src = src;
     },
@@ -2518,6 +4097,16 @@ export default function App() {
         isClippingMask: true,
         isSmartObject: clipAsSmartObject,
         imageSrc: photo.src,
+        nativeSrc: photo.src,
+        smartObjectData: clipAsSmartObject
+          ? createInitialSmartDoc(
+              photo.name,
+              photo.src,
+              photo.width,
+              photo.height,
+              latestSheetRef.current.spec.dpi
+            )
+          : undefined,
         sourcePhotoId: photo.id,
         naturalWidth: photo.width,
         naturalHeight: photo.height,
@@ -2604,7 +4193,7 @@ export default function App() {
                     ...l,
                     maskShape: maskUrl ? 'none' : asset.maskShape || 'none',
                     maskUrl,
-                    isShapeLayer: !maskUrl,
+                    isShapeLayer: false,
                     shapeModified: false,
                   }
                 : l
@@ -2726,11 +4315,628 @@ export default function App() {
     return null;
   }, [selectedLayerIds, sheet.layers]);
 
+  // Photoshop 2025 Merge Engine: exact world union bounds (excluding clipped overflow!)
+  const computeLayerWorldBounds = useCallback(
+    (l: AlbumLayer, docW: number, docH: number): { minX: number; minY: number; maxX: number; maxY: number } => {
+      if (l.type === 'background') return { minX: 0, minY: 0, maxX: docW, maxY: docH };
+      if (l.type === 'brush' && l.brushStrokes?.length) {
+        const b = computeBrushLayerBounds(l.brushStrokes, docW, docH);
+        return { minX: b.x, minY: b.y, maxX: b.x + b.width, maxY: b.y + b.height };
+      }
+      const rotRad = ((l.rotation || 0) * Math.PI) / 180;
+      if (Math.abs(rotRad) < 1e-4) {
+        return { minX: l.x, minY: l.y, maxX: l.x + l.width, maxY: l.y + l.height };
+      }
+      const cx = l.x + l.width / 2;
+      const cy = l.y + l.height / 2;
+      const hw = l.width / 2;
+      const hh = l.height / 2;
+      const cosR = Math.cos(rotRad);
+      const sinR = Math.sin(rotRad);
+      const corners = [
+        [-hw, -hh],
+        [hw, -hh],
+        [hw, hh],
+        [-hw, hh],
+      ];
+      let minX = Infinity,
+        minY = Infinity,
+        maxX = -Infinity,
+        maxY = -Infinity;
+      for (const [dx, dy] of corners) {
+        const wx = cx + dx * cosR - dy * sinR;
+        const wy = cy + dx * sinR + dy * cosR;
+        if (wx < minX) minX = wx;
+        if (wx > maxX) maxX = wx;
+        if (wy < minY) minY = wy;
+        if (wy > maxY) maxY = wy;
+      }
+      return { minX, minY, maxX, maxY };
+    },
+    []
+  );
+
+  const computeMergeUnionBounds = useCallback(
+    (layersToDraw: AlbumLayer[], docW: number, docH: number) => {
+      if (layersToDraw.some((l) => l.visible && l.type === 'background')) {
+        return { x: 0, y: 0, width: docW, height: docH };
+      }
+      let minX = Infinity,
+        minY = Infinity,
+        maxX = -Infinity,
+        maxY = -Infinity;
+      for (let i = 0; i < layersToDraw.length; i++) {
+        const l = layersToDraw[i];
+        if (!l.visible) continue;
+        // Clipped layers (Ctrl+Alt+G) NEVER expand the merged bounds beyond their base box!
+        if (l.isClippingMask && i > 0) continue;
+        const b = computeLayerWorldBounds(l, docW, docH);
+        const pad = l.type === 'text' ? Math.max(8, Math.round((l.fontSize || 44) * 0.25)) : 4;
+        minX = Math.min(minX, b.minX - pad);
+        minY = Math.min(minY, b.minY - pad);
+        maxX = Math.max(maxX, b.maxX + pad);
+        maxY = Math.max(maxY, b.maxY + pad);
+      }
+      if (!isFinite(minX)) return { x: 0, y: 0, width: docW, height: docH };
+      const x = Math.max(0, Math.floor(minX));
+      const y = Math.max(0, Math.floor(minY));
+      const x2 = Math.min(docW, Math.ceil(maxX));
+      const y2 = Math.min(docH, Math.ceil(maxY));
+      return {
+        x,
+        y,
+        width: Math.max(4, x2 - x),
+        height: Math.max(4, y2 - y),
+      };
+    },
+    [computeLayerWorldBounds]
+  );
+
+  const cropCanvasToTightAlphaBounds = useCallback(
+    (
+      canvas: HTMLCanvasElement,
+      offsetX: number,
+      offsetY: number
+    ): { url: string; x: number; y: number; width: number; height: number } | null => {
+      const cw = canvas.width;
+      const ch = canvas.height;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx || cw <= 0 || ch <= 0) return null;
+      let imgData: ImageData;
+      try {
+        imgData = ctx.getImageData(0, 0, cw, ch);
+      } catch {
+        return {
+          url: canvas.toDataURL('image/png'),
+          x: offsetX,
+          y: offsetY,
+          width: cw,
+          height: ch,
+        };
+      }
+      const d = imgData.data;
+      let minX = cw,
+        minY = ch,
+        maxX = -1,
+        maxY = -1;
+      for (let y = 0; y < ch; y++) {
+        const row = y * cw * 4;
+        for (let x = 0; x < cw; x++) {
+          if (d[row + x * 4 + 3] > 0) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      if (maxX < minX || maxY < minY) return null;
+      const tightW = Math.max(1, maxX - minX + 1);
+      const tightH = Math.max(1, maxY - minY + 1);
+      const trimmed = document.createElement('canvas');
+      trimmed.width = tightW;
+      trimmed.height = tightH;
+      const tctx = trimmed.getContext('2d')!;
+      tctx.drawImage(canvas, minX, minY, tightW, tightH, 0, 0, tightW, tightH);
+      if (typeof createImageBitmap === 'function') {
+        createImageBitmap(trimmed).then((bm) => bm.close()).catch(() => {});
+      }
+      return {
+        url: trimmed.toDataURL('image/png'),
+        x: Math.round(offsetX + minX),
+        y: Math.round(offsetY + minY),
+        width: tightW,
+        height: tightH,
+      };
+    },
+    []
+  );
+
+  // Photoshop 2025 Merge Engine helper: composites an ordered slice of layers (with clipping masks, shapes, brushes, text scales & masks!) onto a union canvas
+  const rasterizeLayersToCanvas = useCallback(
+    async (
+      layersToDraw: AlbumLayer[],
+      docW: number,
+      docH: number,
+      region?: { x: number; y: number; width: number; height: number }
+    ): Promise<HTMLCanvasElement> => {
+      const reg = region || { x: 0, y: 0, width: docW, height: docH };
+      const c = document.createElement('canvas');
+      c.width = Math.max(4, Math.round(reg.width));
+      c.height = Math.max(4, Math.round(reg.height));
+      const ctx = c.getContext('2d')!;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      const loadImg = (url: string) =>
+        new Promise<HTMLImageElement | null>((resolve) => {
+          const el = new Image();
+          if (!url.startsWith('blob:') && !url.startsWith('data:')) el.crossOrigin = 'anonymous';
+          el.onload = () => resolve(el);
+          el.onerror = () => resolve(null);
+          el.src = url;
+        });
+
+      const toGco = (bm?: BlendMode): GlobalCompositeOperation =>
+        bm === 'multiply' ||
+        bm === 'screen' ||
+        bm === 'overlay' ||
+        bm === 'darken' ||
+        bm === 'lighten' ||
+        bm === 'color-dodge' ||
+        bm === 'color-burn' ||
+        bm === 'hard-light' ||
+        bm === 'soft-light' ||
+        bm === 'difference' ||
+        bm === 'exclusion' ||
+        bm === 'hue' ||
+        bm === 'saturation' ||
+        bm === 'color' ||
+        bm === 'luminosity'
+          ? bm
+          : 'source-over';
+
+      const drawSingleLayer = async (targetCtx: CanvasRenderingContext2D, l: AlbumLayer) => {
+        if (l.type === 'background') {
+          targetCtx.fillStyle = l.bgColor || '#ffffff';
+          targetCtx.fillRect(0, 0, c.width, c.height);
+          if (l.bgImageSrc) {
+            const bg = await loadImg(l.bgImageSrc);
+            if (bg) targetCtx.drawImage(bg, -reg.x, -reg.y, docW, docH);
+          }
+          return;
+        }
+        if (l.type === 'brush' && l.brushStrokes?.length) {
+          targetCtx.save();
+          targetCtx.translate(-reg.x, -reg.y);
+          renderBrushStrokesToContext(targetCtx, l.brushStrokes, 1, 1);
+          targetCtx.restore();
+          return;
+        }
+        if (l.type === 'text' && l.textContent) {
+          targetCtx.save();
+          const lx = l.x - reg.x;
+          const ly = l.y - reg.y;
+          targetCtx.translate(lx + l.width / 2, ly + l.height / 2);
+          if (l.rotation) targetCtx.rotate((l.rotation * Math.PI) / 180);
+          targetCtx.scale(
+            (l.flipX ? -1 : 1) * (l.textScaleX ?? 1),
+            (l.flipY ? -1 : 1) * (l.textScaleY ?? 1)
+          );
+          targetCtx.fillStyle = l.textColor || '#ffffff';
+          targetCtx.font = `${l.fontWeight || 600} ${l.fontSize || 48}px ${l.fontFamily || 'Inter, sans-serif'}`;
+          targetCtx.textBaseline = 'top';
+          targetCtx.fillText(l.textContent, -l.width / 2, -l.height / 2);
+          targetCtx.restore();
+          return;
+        }
+        if (l.type === 'clip_box') {
+          const baseC = document.createElement('canvas');
+          baseC.width = c.width;
+          baseC.height = c.height;
+          const bCtx = baseC.getContext('2d')!;
+          bCtx.imageSmoothingEnabled = true;
+          bCtx.imageSmoothingQuality = 'high';
+          const lx = l.x - reg.x;
+          const ly = l.y - reg.y;
+          bCtx.save();
+          bCtx.translate(lx + l.width / 2, ly + l.height / 2);
+          if (l.rotation) bCtx.rotate((l.rotation * Math.PI) / 180);
+          bCtx.scale(l.flipX ? -1 : 1, l.flipY ? -1 : 1);
+          const baseSrc = l.maskUrl || l.originalShapeSrc;
+          if (baseSrc) {
+            const bImg = await loadImg(baseSrc);
+            if (bImg) bCtx.drawImage(bImg, -l.width / 2, -l.height / 2, l.width, l.height);
+          } else {
+            const r = Math.max(0, l.cornerRadius || 0);
+            bCtx.beginPath();
+            if (r > 0 && typeof bCtx.roundRect === 'function') {
+              bCtx.roundRect(-l.width / 2, -l.height / 2, l.width, l.height, r);
+            } else {
+              bCtx.rect(-l.width / 2, -l.height / 2, l.width, l.height);
+            }
+            bCtx.fillStyle = l.boxFillColor || '#888888';
+            bCtx.fill();
+          }
+          bCtx.restore();
+
+          if (l.clippedPhoto) {
+            const cp = l.clippedPhoto;
+            const pSrc = cp.pfixPreviewSrc || cp.src;
+            if (pSrc) {
+              const pImg = await loadImg(pSrc);
+              if (pImg) {
+                const pRect =
+                  cp.lockedRect ||
+                  (() => {
+                    const f = computeFittedImageRect(
+                      cp.naturalWidth || pImg.naturalWidth,
+                      cp.naturalHeight || pImg.naturalHeight,
+                      l.width,
+                      l.height,
+                      cp.fitMode,
+                      cp.scale,
+                      cp.panX,
+                      cp.panY
+                    );
+                    return {
+                      x: l.x + f.offsetX,
+                      y: l.y + f.offsetY,
+                      width: f.drawW,
+                      height: f.drawH,
+                    };
+                  })();
+                bCtx.save();
+                bCtx.globalCompositeOperation = 'source-in';
+                const px = pRect.x - reg.x;
+                const py = pRect.y - reg.y;
+                bCtx.translate(px + pRect.width / 2, py + pRect.height / 2);
+                bCtx.scale(cp.flipX ? -1 : 1, cp.flipY ? -1 : 1);
+                bCtx.drawImage(pImg, -pRect.width / 2, -pRect.height / 2, pRect.width, pRect.height);
+                bCtx.restore();
+              }
+            }
+          }
+          targetCtx.drawImage(baseC, 0, 0);
+          return;
+        }
+
+        const src = l.pfixPreviewSrc || l.imageSrc;
+        if (!src) return;
+        const img = await loadImg(src);
+        if (!img) return;
+        const layerC = document.createElement('canvas');
+        layerC.width = c.width;
+        layerC.height = c.height;
+        const lCtx = layerC.getContext('2d')!;
+        lCtx.imageSmoothingEnabled = true;
+        lCtx.imageSmoothingQuality = 'high';
+        const lx = l.x - reg.x;
+        const ly = l.y - reg.y;
+        lCtx.save();
+        lCtx.translate(lx + l.width / 2, ly + l.height / 2);
+        if (l.rotation) lCtx.rotate((l.rotation * Math.PI) / 180);
+        lCtx.scale(l.flipX ? -1 : 1, l.flipY ? -1 : 1);
+        lCtx.drawImage(img, -l.width / 2, -l.height / 2, l.width, l.height);
+        if (l.hasLayerMask && l.layerMaskSrc) {
+          const mImg = await loadImg(l.layerMaskSrc);
+          if (mImg) {
+            lCtx.globalCompositeOperation = 'destination-in';
+            lCtx.drawImage(mImg, -l.width / 2, -l.height / 2, l.width, l.height);
+          }
+        }
+        lCtx.restore();
+        targetCtx.drawImage(layerC, 0, 0);
+      };
+
+      for (let i = 0; i < layersToDraw.length; i++) {
+        const base = layersToDraw[i];
+        if (!base.visible) continue;
+
+        // Gather any immediately following clipping mask layers (Ctrl+Alt+G)
+        const clippedChildren: AlbumLayer[] = [];
+        let j = i + 1;
+        while (j < layersToDraw.length && layersToDraw[j].isClippingMask) {
+          if (layersToDraw[j].visible) clippedChildren.push(layersToDraw[j]);
+          j++;
+        }
+
+        if (clippedChildren.length > 0 && base.type !== 'background') {
+          const stackC = document.createElement('canvas');
+          stackC.width = c.width;
+          stackC.height = c.height;
+          const sCtx = stackC.getContext('2d')!;
+          await drawSingleLayer(sCtx, base);
+          for (const child of clippedChildren) {
+            sCtx.save();
+            sCtx.globalCompositeOperation = 'source-atop';
+            sCtx.globalAlpha = Math.max(0, Math.min(1, child.opacity / 100));
+            await drawSingleLayer(sCtx, child);
+            sCtx.restore();
+          }
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, Math.min(1, base.opacity / 100));
+          ctx.globalCompositeOperation = toGco(base.blendMode);
+          ctx.drawImage(stackC, 0, 0);
+          ctx.restore();
+          i = j - 1;
+        } else {
+          ctx.save();
+          ctx.globalAlpha = Math.max(0, Math.min(1, base.opacity / 100));
+          ctx.globalCompositeOperation = toGco(base.blendMode);
+          await drawSingleLayer(ctx, base);
+          ctx.restore();
+        }
+      }
+      return c;
+    },
+    []
+  );
+
+  // Dynamic Ctrl+E label following Photoshop 2025 conventions
+  const dynamicMergeLabel = useMemo(() => {
+    if (selectedLayerIds.length > 1) return 'Merge Layers';
+    const primary = sheet.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]);
+    if (primary) {
+      const idx = sheet.layers.findIndex((l) => l.id === primary.id);
+      if (idx >= 0 && sheet.layers[idx + 1]?.isClippingMask) return 'Merge Clipping Mask';
+      if (primary.psdGroupPath?.length) return 'Merge Group';
+    }
+    return 'Merge Down';
+  }, [selectedLayerIds, sheet.layers]);
+
+  const handleMergeSmart = useCallback(async () => {
+    const curSheet = latestSheetRef.current;
+    if (!curSheet.layers.length) return;
+    const { workWidth, workHeight } = curSheet.spec;
+
+    // 1. Multi-select → Merge selected layers into tight non-transparent pixel bounds
+    if (selectedLayerIds.length > 1) {
+      const selSet = new Set(selectedLayerIds);
+      const targets = curSheet.layers.filter((l) => selSet.has(l.id));
+      if (targets.length < 2) return;
+      const topIdx = Math.max(...targets.map((t) => curSheet.layers.indexOf(t)));
+      const topLayer = curSheet.layers[topIdx];
+      const hasBg = targets.some((t) => t.visible && t.type === 'background');
+      const union = computeMergeUnionBounds(targets, workWidth, workHeight);
+      const canvas = await rasterizeLayersToCanvas(targets, workWidth, workHeight, union);
+      const tight = hasBg
+        ? { url: canvas.toDataURL('image/png'), x: 0, y: 0, width: workWidth, height: workHeight }
+        : cropCanvasToTightAlphaBounds(canvas, union.x, union.y);
+      if (!tight) {
+        pushToast('Merged layers are completely transparent.', 'warning');
+        return;
+      }
+      const merged: AlbumLayer = {
+        ...topLayer,
+        id: `mrg-${Date.now()}`,
+        type: 'image',
+        x: tight.x,
+        y: tight.y,
+        width: tight.width,
+        height: tight.height,
+        naturalWidth: tight.width,
+        naturalHeight: tight.height,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        opacity: 100,
+        blendMode: 'normal',
+        imageSrc: tight.url,
+        nativeSrc: tight.url,
+        clippedPhoto: null,
+        hasLayerMask: false,
+        layerMaskSrc: undefined,
+        isSmartObject: false,
+        isShapeLayer: false,
+      };
+      mutateSheet((prev) => {
+        const next: AlbumLayer[] = [];
+        let inserted = false;
+        for (let i = 0; i < prev.layers.length; i++) {
+          const l = prev.layers[i];
+          if (selSet.has(l.id)) {
+            if (!inserted && i === topIdx) {
+              next.push(merged);
+              inserted = true;
+            }
+          } else {
+            next.push(l);
+          }
+        }
+        if (!inserted) next.push(merged);
+        return { ...prev, layers: next };
+      }, true);
+      setSelectedLayerIds([merged.id]);
+      pushToast(`Merged ${targets.length} layers (${tight.width}×${tight.height} px).`, 'success');
+      return;
+    }
+
+    const primary = curSheet.layers.find((l) => l.id === selectedLayerIds[selectedLayerIds.length - 1]);
+    if (!primary) return;
+    const pIdx = curSheet.layers.findIndex((l) => l.id === primary.id);
+
+    // 2. Base with clipping mask layers above → Merge Clipping Mask strictly within base bounds
+    const clippedAbove: AlbumLayer[] = [];
+    for (let i = pIdx + 1; i < curSheet.layers.length; i++) {
+      if (curSheet.layers[i].isClippingMask) clippedAbove.push(curSheet.layers[i]);
+      else break;
+    }
+    if (clippedAbove.length > 0) {
+      const group = [primary, ...clippedAbove];
+      const dropIds = new Set(group.map((g) => g.id));
+      const union = computeMergeUnionBounds(group, workWidth, workHeight);
+      const canvas = await rasterizeLayersToCanvas(group, workWidth, workHeight, union);
+      const tight = cropCanvasToTightAlphaBounds(canvas, union.x, union.y);
+      if (!tight) {
+        pushToast('Merged clipping mask is completely transparent.', 'warning');
+        return;
+      }
+      const merged: AlbumLayer = {
+        ...primary,
+        id: `mrg-clip-${Date.now()}`,
+        type: 'image',
+        x: tight.x,
+        y: tight.y,
+        width: tight.width,
+        height: tight.height,
+        naturalWidth: tight.width,
+        naturalHeight: tight.height,
+        rotation: 0,
+        flipX: false,
+        flipY: false,
+        opacity: 100,
+        blendMode: 'normal',
+        imageSrc: tight.url,
+        nativeSrc: tight.url,
+        clippedPhoto: null,
+        hasLayerMask: false,
+        layerMaskSrc: undefined,
+        isClippingMask: false,
+        isSmartObject: false,
+        isShapeLayer: false,
+      };
+      mutateSheet(
+        (prev) => ({
+          ...prev,
+          layers: prev.layers.flatMap((l) => (l.id === primary.id ? [merged] : dropIds.has(l.id) ? [] : [l])),
+        }),
+        true
+      );
+      setSelectedLayerIds([merged.id]);
+      pushToast(`Merged clipping mask onto "${primary.name}" (${tight.width}×${tight.height} px).`, 'success');
+      return;
+    }
+
+    // 3. Single layer → Merge Down with layer immediately below (auto-crop unless below is Background)
+    if (pIdx <= 0) return;
+    const below = curSheet.layers[pIdx - 1];
+    const isBelowBg = below.type === 'background';
+    const union = isBelowBg
+      ? { x: 0, y: 0, width: workWidth, height: workHeight }
+      : computeMergeUnionBounds([below, primary], workWidth, workHeight);
+    const canvas = await rasterizeLayersToCanvas([below, primary], workWidth, workHeight, union);
+    const tight = isBelowBg
+      ? { url: canvas.toDataURL('image/png'), x: 0, y: 0, width: workWidth, height: workHeight }
+      : cropCanvasToTightAlphaBounds(canvas, union.x, union.y);
+    if (!tight) {
+      pushToast('Merged layer is completely transparent.', 'warning');
+      return;
+    }
+    const merged: AlbumLayer = {
+      ...below,
+      type: isBelowBg ? 'background' : 'image',
+      x: tight.x,
+      y: tight.y,
+      width: tight.width,
+      height: tight.height,
+      naturalWidth: tight.width,
+      naturalHeight: tight.height,
+      rotation: 0,
+      flipX: false,
+      flipY: false,
+      opacity: 100,
+      blendMode: 'normal',
+      imageSrc: isBelowBg ? undefined : tight.url,
+      bgImageSrc: isBelowBg ? tight.url : below.bgImageSrc,
+      nativeSrc: tight.url,
+      clippedPhoto: null,
+      hasLayerMask: false,
+      layerMaskSrc: undefined,
+      isSmartObject: false,
+      isShapeLayer: false,
+    };
+    mutateSheet(
+      (prev) => ({
+        ...prev,
+        layers: prev.layers.flatMap((l) => (l.id === below.id ? [merged] : l.id === primary.id ? [] : [l])),
+      }),
+      true
+    );
+    setSelectedLayerIds([merged.id]);
+    pushToast(
+      `Merged "${primary.name}" down into "${below.name}" (${tight.width}×${tight.height} px).`,
+      'success'
+    );
+  }, [computeMergeUnionBounds, cropCanvasToTightAlphaBounds, mutateSheet, pushToast, rasterizeLayersToCanvas, selectedLayerIds]);
+
+  const handleMergeVisible = useCallback(async () => {
+    const curSheet = latestSheetRef.current;
+    const visible = curSheet.layers.filter((l) => l.visible);
+    if (visible.length === 0) return;
+    const { workWidth, workHeight } = curSheet.spec;
+    const hasBg = visible.some((l) => l.type === 'background');
+    const union = hasBg
+      ? { x: 0, y: 0, width: workWidth, height: workHeight }
+      : computeMergeUnionBounds(visible, workWidth, workHeight);
+    const canvas = await rasterizeLayersToCanvas(visible, workWidth, workHeight, union);
+    const tight = hasBg
+      ? { url: canvas.toDataURL('image/png'), x: 0, y: 0, width: workWidth, height: workHeight }
+      : cropCanvasToTightAlphaBounds(canvas, union.x, union.y);
+    if (!tight) {
+      pushToast('Visible layers are completely transparent.', 'warning');
+      return;
+    }
+    const merged: AlbumLayer = {
+      id: `mrg-vis-${Date.now()}`,
+      name: hasBg ? 'Background' : 'Merged Visible',
+      type: hasBg ? 'background' : 'image',
+      x: tight.x,
+      y: tight.y,
+      width: tight.width,
+      height: tight.height,
+      naturalWidth: tight.width,
+      naturalHeight: tight.height,
+      ...DEFAULT_LAYER_STYLE,
+      opacity: 100,
+      blendMode: 'normal',
+      visible: true,
+      locked: hasBg,
+      imageSrc: hasBg ? undefined : tight.url,
+      bgImageSrc: hasBg ? tight.url : undefined,
+      nativeSrc: tight.url,
+    };
+    const hidden = curSheet.layers.filter((l) => !l.visible);
+    mutateSheet((prev) => ({ ...prev, layers: [merged, ...hidden] }), true);
+    setSelectedLayerIds([merged.id]);
+    pushToast('Merged all visible layers (hidden layers kept).', 'success');
+  }, [computeMergeUnionBounds, cropCanvasToTightAlphaBounds, mutateSheet, pushToast, rasterizeLayersToCanvas]);
+
+  const handleStampVisible = useCallback(async () => {
+    const curSheet = latestSheetRef.current;
+    const visible = curSheet.layers.filter((l) => l.visible);
+    if (visible.length === 0) return;
+    const { workWidth, workHeight } = curSheet.spec;
+    const canvas = await rasterizeLayersToCanvas(visible, workWidth, workHeight);
+    const url = canvas.toDataURL('image/png');
+    const stamped: AlbumLayer = {
+      id: `stamp-${Date.now()}`,
+      name: `Stamp Visible ${curSheet.layers.length}`,
+      type: 'image',
+      x: 0,
+      y: 0,
+      width: workWidth,
+      height: workHeight,
+      ...DEFAULT_LAYER_STYLE,
+      opacity: 100,
+      blendMode: 'normal',
+      visible: true,
+      imageSrc: url,
+      nativeSrc: url,
+    };
+    mutateSheet((prev) => ({ ...prev, layers: [...prev.layers, stamped] }), true);
+    setSelectedLayerIds([stamped.id]);
+    pushToast('Stamped visible layers onto new top layer.', 'success');
+  }, [mutateSheet, pushToast, rasterizeLayersToCanvas]);
+
   // Context menu action handler
   const handleContextMenuAction = useCallback(
     (action: ContextMenuAction) => {
       if (action === 'duplicate') return handleDuplicateSelected();
       if (action === 'delete') return handleDeleteSelected();
+      if (action === 'merge_smart') return void handleMergeSmart();
+      if (action === 'merge_visible') return void handleMergeVisible();
+      if (action === 'stamp_visible') return void handleStampVisible();
 
       if (action === 'swap_two' && swappablePair) {
         const [a, b] = swappablePair;
@@ -2941,6 +5147,146 @@ export default function App() {
           setSelectedLayerIds([standaloneId]);
           setSelectedClipTarget('slot');
           pushToast(`Released "${cp.photoName}" directly above "${l.name}".`, 'success');
+        } else if (action === 'convert_smart' && l.type !== 'background') {
+          // Always populate a non-empty smartObjectData document so Edit Contents (.psb) & PSD export never open empty!
+          if (l.type === 'clip_box' && l.clippedPhoto) {
+            const cp = l.clippedPhoto;
+            const cpSrc = cp.nativeSrc || cp.pfixOriginalSrc || cp.pfixPreviewSrc || cp.src;
+            const cpW = Math.max(16, Math.round(cp.naturalWidth || l.width));
+            const cpH = Math.max(16, Math.round(cp.naturalHeight || l.height));
+            const soData = hasDrawableSmartContent(cp.smartObjectData)
+              ? cp.smartObjectData
+              : cpSrc
+                ? createInitialSmartDoc(cp.photoName || l.name, cpSrc, cpW, cpH, prev.spec.dpi)
+                : undefined;
+            layers[idx] = {
+              ...l,
+              clippedPhoto: {
+                ...cp,
+                isSmartObject: true,
+                nativeSrc: cpSrc || cp.nativeSrc,
+                smartObjectKey: cp.smartObjectKey || `${prev.id}:${l.id}:clip_photo`,
+                smartObjectData: soData,
+              },
+            };
+          } else {
+            const soData = hasDrawableSmartContent(l.smartObjectData)
+              ? l.smartObjectData
+              : createSmartDocFromLayer(l, prev.spec.dpi);
+            layers[idx] = {
+              ...l,
+              isSmartObject: true,
+              nativeSrc: l.nativeSrc || l.imageSrc,
+              smartObjectKey: l.smartObjectKey || `${prev.id}:${l.id}:image`,
+              smartObjectData: soData,
+            };
+          }
+          pushToast(`Converted "${l.name}" to Smart Object.`, 'success');
+        } else if (action === 'rasterize_smart' && l.type !== 'background') {
+          // Preserve exact layer name, stack index, opacity, blend mode, clipping, and mask!
+          if (l.type === 'clip_box' && l.clippedPhoto) {
+            layers[idx] = {
+              ...l,
+              clippedPhoto: { ...l.clippedPhoto, isSmartObject: false },
+            };
+          } else {
+            layers[idx] = { ...l, isSmartObject: false, smartObjectData: undefined };
+          }
+          pushToast(`Rasterized "${l.name}" to normal layer.`, 'success');
+        } else if (action === 'new_smart_copy' && l.type !== 'background') {
+          // Exact Photoshop "New Smart Object via Copy": brand-new independent smartObjectKey & deep-cloned data!
+          const clonedRaw = shallowCloneSheet({ ...prev, layers: [l] }).layers[0];
+          const freshUid =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+          const newId = `${l.type}-so-${freshUid.slice(0, 8)}`;
+          const independentLayer: AlbumLayer = {
+            ...clonedRaw,
+            id: newId,
+            name: `${l.name} (Independent)`,
+            smartObjectKey: `${prev.id}:${newId}:image`,
+            ...(clonedRaw.clippedPhoto
+              ? {
+                  clippedPhoto: {
+                    ...clonedRaw.clippedPhoto,
+                    smartObjectKey: `${prev.id}:${newId}:clip_photo`,
+                  },
+                }
+              : {}),
+          };
+          layers.splice(idx + 1, 0, independentLayer);
+          setSelectedLayerIds([newId]);
+          pushToast(`Created independent Smart Object copy "${independentLayer.name}".`, 'success');
+        } else if (action === 'convert_to_layers') {
+          const soData = l.smartObjectData;
+          const soLayers = Array.isArray(soData?.layers)
+            ? soData!.layers.filter((sl) => sl && typeof sl === 'object' && sl.type !== 'background')
+            : [];
+          if (soLayers.length > 0) {
+            const soW = Math.max(1, soData?.spec?.workWidth || l.naturalWidth || l.width || 1);
+            const soH = Math.max(1, soData?.spec?.workHeight || l.naturalHeight || l.height || 1);
+            const scaleX = Math.max(0.01, (l.width || soW) / soW);
+            const scaleY = Math.max(0.01, (l.height || soH) / soH);
+            const unpacked: AlbumLayer[] = soLayers.map((sl, sIdx) => {
+              const safeW = Math.max(4, Math.round((Number(sl.width) || 100) * scaleX));
+              const safeH = Math.max(4, Math.round((Number(sl.height) || 100) * scaleY));
+              const safeX = Math.round((Number(l.x) || 0) + (Number(sl.x) || 0) * scaleX);
+              const safeY = Math.round((Number(l.y) || 0) + (Number(sl.y) || 0) * scaleY);
+              const uid =
+                typeof crypto !== 'undefined' && crypto.randomUUID
+                  ? `unp-${crypto.randomUUID()}`
+                  : `unp-${Date.now()}-${sIdx}-${Math.random().toString(36).slice(2, 6)}`;
+              return {
+                ...DEFAULT_LAYER_STYLE,
+                ...sl,
+                id: uid,
+                name: sl.name || `Layer ${sIdx + 1}`,
+                x: safeX,
+                y: safeY,
+                width: safeW,
+                height: safeH,
+                opacity: typeof sl.opacity === 'number' ? sl.opacity : 100,
+                blendMode: sl.blendMode || 'normal',
+                rotation: (Number(sl.rotation) || 0) + (Number(l.rotation) || 0),
+                flipX: Boolean(sl.flipX) !== Boolean(l.flipX),
+                flipY: Boolean(sl.flipY) !== Boolean(l.flipY),
+                visible: sl.visible !== false,
+                isSmartObject: false,
+                smartObjectData: undefined,
+              };
+            });
+            layers.splice(idx, 1, ...unpacked);
+            setSelectedLayerIds([unpacked[unpacked.length - 1].id]);
+            pushToast(`Unpacked ${unpacked.length} layer(s) from "${l.name}".`, 'success');
+          } else {
+            // Crash-proof fallback for single-image / legacy Smart Objects with no internal layers array
+            const fallbackSrc =
+              l.type === 'clip_box' && l.clippedPhoto
+                ? l.clippedPhoto.nativeSrc || l.clippedPhoto.src
+                : l.nativeSrc || l.imageSrc;
+            if (l.type === 'clip_box' && l.clippedPhoto) {
+              layers[idx] = {
+                ...l,
+                isSmartObject: false,
+                smartObjectData: undefined,
+                clippedPhoto: {
+                  ...l.clippedPhoto,
+                  isSmartObject: false,
+                  smartObjectData: undefined,
+                },
+              };
+            } else {
+              layers[idx] = {
+                ...l,
+                type: 'image',
+                imageSrc: fallbackSrc,
+                isSmartObject: false,
+                smartObjectData: undefined,
+              };
+            }
+            pushToast(`Converted "${l.name}" to standard raster layer.`, 'success');
+          }
         } else if (action === 'toggle_smart' && l.clippedPhoto) {
           layers[idx] = {
             ...l,
@@ -2983,7 +5329,10 @@ export default function App() {
       copiedStyle,
       handleDeleteSelected,
       handleDuplicateSelected,
+      handleMergeSmart,
+      handleMergeVisible,
       handleOpenSmartObject,
+      handleStampVisible,
       mutateSheet,
       pushToast,
       selectedLayerIds,
@@ -3547,8 +5896,17 @@ export default function App() {
       if (!prev.bgRemoved && next.bgRemoved) {
         setPFixBusy(true);
         pushToast('Removing background into non-destructive Layer Mask…', 'info');
-        void runAutoRemoveBgMask(pfixTarget.origSrc)
-          .then(({ maskDataUrl, engine }) => {
+        const bgLayer = latestSheetRef.current.layers.find((l) => l.id === pfixTarget.layerId);
+        const bgSrcUrl =
+          getSmartObjectBuffer(
+            bgLayer?.type === 'clip_box' ? bgLayer.clippedPhoto?.smartObjectKey : bgLayer?.smartObjectKey
+          )?.objectUrl ||
+          (bgLayer?.type === 'clip_box' ? bgLayer.clippedPhoto?.nativeSrc : bgLayer?.nativeSrc) ||
+          pfixTarget.origSrc;
+        void runAutoRemoveBgMask(bgSrcUrl, {
+          onProgress: (msg) => pushToast(msg, 'info'),
+        })
+          .then(({ maskDataUrl, engine, detail }) => {
             mutateSheet(
               (s) => ({
                 ...s,
@@ -3561,6 +5919,7 @@ export default function App() {
                         layerMaskLinked: true,
                         layerMaskInverted: false,
                         layerMaskSrc: maskDataUrl,
+                        maskBrushStrokes: [],
                         maskModified: true,
                       }
                     : l
@@ -3568,11 +5927,14 @@ export default function App() {
               }),
               true
             );
+            setActiveEditTarget('mask');
+            setBrushSettings((prevB) => ({ ...prevB, color: '#ffffff' }));
+            setTool('brush');
             pushToast(
               engine === 'imgly-onnx'
-                ? 'Background removed as Layer Mask (AI model) — original pixels untouched!'
-                : 'Background removed as Layer Mask — original pixels untouched!',
-              'success'
+                ? `BG removed via AI (${detail || 'ISNet'}) as editable Layer Mask — paint White to restore!`
+                : 'BG mask created (offline mode) — click Mask Thumbnail & paint White to restore areas!',
+              engine === 'imgly-onnx' ? 'success' : 'warning'
             );
           })
           .catch((err) => {
@@ -4231,20 +6593,18 @@ export default function App() {
 
       if ((e.ctrlKey || e.metaKey) && e.altKey && key === 'g') {
         e.preventDefault();
-        if (selectedLayerIds.length > 0) {
-          const selSet = new Set(selectedLayerIds);
-          mutateSheet(
-            (prev) => ({
-              ...prev,
-              layers: prev.layers.map((l) =>
-                selSet.has(l.id) && l.type !== 'background'
-                  ? { ...l, isClippingMask: !l.isClippingMask }
-                  : l
-              ),
-            }),
-            true
-          );
-        }
+        // Exact Photoshop 2025 Ctrl+Alt+G rule: strictly toggle ONLY the active target layer — NEVER cascade to lower boxes!
+        const targetId = selectedLayerIds[selectedLayerIds.length - 1];
+        if (!targetId) return;
+        mutateSheet((prev) => {
+          const idx = prev.layers.findIndex((l) => l.id === targetId);
+          if (idx <= 0) return prev; // bottom-most layer has nothing beneath it to clip to
+          const target = prev.layers[idx];
+          if (!target || target.type === 'background') return prev;
+          const nextLayers = [...prev.layers];
+          nextLayers[idx] = { ...target, isClippingMask: !target.isClippingMask };
+          return { ...prev, layers: nextLayers };
+        }, true);
         return;
       }
 
@@ -4260,27 +6620,44 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'd') {
         e.preventDefault();
         setSelectionPath(null);
+        setActiveSelectionMask(null);
         setSelectionFeather(0);
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && key === 'e') {
+        e.preventDefault();
+        if (e.shiftKey && e.altKey) void handleStampVisible();
+        else if (e.shiftKey) void handleMergeVisible();
+        else void handleMergeSmart();
+        return;
+      }
+
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'Backspace' || e.key === 'Delete')) {
-        if (!isInput && selectionPath && selectionPath.length >= 3) {
+        if (!isInput) {
           e.preventDefault();
-          void handleFillSelectionWithForeground();
+          void handleFillSelectionWithForeground(brushSettings.color);
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'Backspace' || e.key === 'Delete')) {
+        if (!isInput) {
+          e.preventDefault();
+          void handleFillSelectionWithForeground(backgroundColor);
           return;
         }
       }
 
       if ((e.ctrlKey || e.metaKey) && key === 't') {
         e.preventDefault();
-        setTool('transform');
+        handleEnterFreeTransform();
         return;
       }
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'j') {
         e.preventDefault();
-        handleDuplicateSelected();
+        void handleDuplicateSelected();
         return;
       }
 
@@ -4367,25 +6744,6 @@ export default function App() {
           }),
           true
         );
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.altKey && key === 'g') {
-        e.preventDefault();
-        const targetId = selectedLayerIds[selectedLayerIds.length - 1];
-        if (targetId) {
-          mutateSheet(
-            (prev) => ({
-              ...prev,
-              layers: prev.layers.map((l) =>
-                l.id === targetId && l.type !== 'background'
-                  ? { ...l, isClippingMask: !l.isClippingMask }
-                  : l
-              ),
-            }),
-            true
-          );
-        }
         return;
       }
 
@@ -4522,7 +6880,41 @@ export default function App() {
           return;
         }
         if (key === 'j') {
-          setTool('patch');
+          setTool((prev) => (prev === 'patch' ? 'spot_heal' : 'patch'));
+          return;
+        }
+        if (key === 'w') {
+          setTool((prev) =>
+            e.shiftKey
+              ? prev === 'object_select'
+                ? 'quick_select'
+                : prev === 'quick_select'
+                ? 'magic_wand'
+                : 'object_select'
+              : prev === 'object_select' || prev === 'quick_select' || prev === 'magic_wand'
+              ? prev
+              : 'object_select'
+          );
+          return;
+        }
+        if (key === 'u') {
+          if (e.shiftKey) {
+            const order: ShapeKind[] = [
+              'rect',
+              'rounded_rect',
+              'ellipse',
+              'triangle',
+              'polygon',
+              'line',
+              'heart',
+              'badge',
+            ];
+            setShapeOptions((prev) => {
+              const nextIdx = (order.indexOf(prev.kind) + 1) % order.length;
+              return { ...prev, kind: order[nextIdx] };
+            });
+          }
+          setTool('shape');
           return;
         }
         if (key === 'b') {
@@ -4543,9 +6935,30 @@ export default function App() {
         }
       }
 
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && !isInput) {
+        e.preventDefault();
+        setFullscreenClean((v) => !v);
+        return;
+      }
+
+      if (e.key === 'Enter' && tool === 'transform' && !isInput) {
+        e.preventDefault();
+        void handleCommitTransform();
+        setTool('move');
+        return;
+      }
+
       if (e.key === 'Escape') {
+        if (tool === 'transform' && transformCancelSnapshotRef.current) {
+          const snap = transformCancelSnapshotRef.current;
+          transformCancelSnapshotRef.current = null;
+          mutateSheet(() => snap, false);
+          setTool('move');
+          return;
+        }
         setCropEditLayerId(null);
         setSelectionPath(null);
+        setActiveSelectionMask(null);
         setSelectionFeather(0);
         setBrushPopup((p) => ({ ...p, open: false }));
         setContextMenu((p) => ({ ...p, visible: false }));
@@ -4555,7 +6968,13 @@ export default function App() {
 
       if (selectedLayerIds.length === 0) return;
 
-      if (e.key === 'Delete' || e.key === 'Backspace') {
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
         e.preventDefault();
         handleDeleteSelected();
         return;
@@ -4581,7 +7000,7 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleDeleteSelected, handleDuplicateSelected, handleFillSelectionWithForeground, handleMoveLayersBatch, handleRedo, handleResetColors, handleSaveSmartObject, handleSwapColors, handleUndo, mutateSheet, selectedLayerIds, selectionPath, tool]);
+  }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCommitTransform, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handleRedo, handleResetColors, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, mutateSheet, selectedLayerIds, selectionPath, tool]);
 
   const contextLayer = sheet.layers.find((l) => l.id === contextMenu.layerId) || null;
   const stackedLayers = contextMenu.stackedLayerIds
@@ -4706,32 +7125,55 @@ export default function App() {
         onAddText={handleAddTextLayer}
         onExportPsd={handleExportPsd}
         onExportJpg={handleExportJpg}
+        autoSelect={autoSelect}
+        autoSelectTarget={autoSelectTarget}
+        onChangeAutoSelect={setAutoSelect}
+        onChangeAutoSelectTarget={setAutoSelectTarget}
+        wandOptions={wandOptions}
+        onChangeWandOptions={(patch) => setWandOptions((prev) => ({ ...prev, ...patch }))}
+        onSelectSubject={() => void handleSelectSubject()}
+        shapeOptions={shapeOptions}
+        onChangeShapeOptions={(patch) => setShapeOptions((prev) => ({ ...prev, ...patch }))}
       />
 
       {/* Main Split: Left Column (Canvas + Bottom Dock) | FULL-HEIGHT Right Sidebar */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left Column: Tool Rail + Canvas on top, Bottom Dock flush underneath (NOT full-width!) */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 flex overflow-hidden">
-            <LeftToolRail
-              tool={tool}
-              showGuides={showGuides}
-              showRulers={showRulers}
-              foregroundColor={brushSettings.color}
-              backgroundColor={backgroundColor}
-              onSelectTool={setTool}
-              onToggleGuides={() => setShowGuides((v) => !v)}
-              onToggleRulers={() => setShowRulers((v) => !v)}
-              onOpenSheetSize={() => {
-                setSheetModalMode('resize');
-                setSheetSizeOpen(true);
-              }}
-              onAddDecorBox={handleAddDecorBox}
-              onChangeForegroundColor={handlePickColor}
-              onChangeBackgroundColor={setBackgroundColor}
-              onSwapColors={handleSwapColors}
-              onResetColors={handleResetColors}
-            />
+          <div className="flex-1 min-h-0 flex overflow-hidden relative">
+            {!fullscreenClean && !leftCollapsed && (
+              <LeftToolRail
+                tool={tool}
+                shapeKind={shapeOptions.kind}
+                showGuides={showGuides}
+                showRulers={showRulers}
+                foregroundColor={brushSettings.color}
+                backgroundColor={backgroundColor}
+                onSelectTool={setTool}
+                onSelectShapeKind={(kind) => setShapeOptions((prev) => ({ ...prev, kind }))}
+                onToggleGuides={() => setShowGuides((v) => !v)}
+                onToggleRulers={() => setShowRulers((v) => !v)}
+                onOpenSheetSize={() => {
+                  setSheetModalMode('resize');
+                  setSheetSizeOpen(true);
+                }}
+                onAddDecorBox={handleAddDecorBox}
+                onChangeForegroundColor={handlePickColor}
+                onChangeBackgroundColor={setBackgroundColor}
+                onSwapColors={handleSwapColors}
+                onResetColors={handleResetColors}
+              />
+            )}
+            {!fullscreenClean && (
+              <button
+                type="button"
+                onClick={() => setLeftCollapsed((v) => !v)}
+                title={leftCollapsed ? 'Expand Tools Rail' : 'Collapse Tools Rail'}
+                className="w-2.5 shrink-0 bg-[#1E1E1E] hover:bg-[#3A3A40] border-r border-white/10 text-[9px] text-zinc-400 flex items-center justify-center cursor-pointer select-none"
+              >
+                {leftCollapsed ? '▸' : '◂'}
+              </button>
+            )}
 
             <div className="relative flex-1 min-w-0 min-h-0 flex flex-col">
               <CanvasEditor
@@ -4830,13 +7272,22 @@ export default function App() {
                 selectionPath={selectionPath}
                 onChangeSelectionPath={(pts) => {
                   setSelectionPath(pts);
-                  if (!pts) setSelectionFeather(0);
+                  if (!pts) {
+                    setActiveSelectionMask(null);
+                    setSelectionFeather(0);
+                  }
                 }}
+                activeSelectionMask={activeSelectionMask}
+                onChangeSelectionMask={setActiveSelectionMask}
+                onLiveMaskThumb={handleLiveMaskThumb}
                 selectionFeather={selectionFeather}
                 onChangeSelectionFeather={setSelectionFeather}
                 onFillSelection={() => void handleFillSelectionWithForeground()}
                 onApplyPatchTransfer={(layerId, pts, dx, dy) =>
                   void handleApplyPatchTransfer(layerId, pts, dx, dy)
+                }
+                onApplySpotHeal={(layerId, pts, radius) =>
+                  void handleApplySpotHeal(layerId, pts, radius)
                 }
                 guidesLocked={guidesLocked}
                 snapEnabled={snapEnabled}
@@ -4853,11 +7304,94 @@ export default function App() {
                 }}
                 onOpenFillDialog={() => setFillModalOpen(true)}
                 onOpenStrokeDialog={() => setStrokeModalOpen(true)}
-                onEnterFreeTransform={() => setTool('transform')}
+                onEnterFreeTransform={handleEnterFreeTransform}
                 onChangeBrushSettings={(patch) =>
                   setBrushSettings((prev) => ({ ...prev, ...patch }))
                 }
+                activeEditTarget={activeEditTarget}
+                autoSelect={autoSelect}
+                autoSelectTarget={autoSelectTarget}
+                wandOptions={wandOptions}
+                onSelectClipPhoto={handleSelectClipPhoto}
+                shapeOptions={shapeOptions}
+                onCreateShapeLayer={handleCreateShapeLayer}
+                onEditSmartObjectContents={(layerId) => {
+                  const target = latestSheetRef.current.layers.find((l) => l.id === layerId);
+                  if (!target) return;
+                  if (target.type === 'clip_box' && target.clippedPhoto) {
+                    void handleOpenSmartObject(target.id, 'clip_photo');
+                  } else {
+                    void handleOpenSmartObject(target.id, 'image');
+                  }
+                }}
+                onRasterizeSmartObject={(layerId) => {
+                  mutateSheet(
+                    (prev) => ({
+                      ...prev,
+                      layers: prev.layers.map((l) => {
+                        if (l.id !== layerId) return l;
+                        if (l.type === 'clip_box' && l.clippedPhoto) {
+                          return {
+                            ...l,
+                            clippedPhoto: { ...l.clippedPhoto, isSmartObject: false },
+                          };
+                        }
+                        return { ...l, isSmartObject: false, smartObjectData: undefined };
+                      }),
+                    }),
+                    true
+                  );
+                  pushToast('Smart Object rasterized to normal editable layer.', 'success');
+                }}
+                onRubberBandSelect={(ids, mode) => {
+                  if (mode === 'replace') {
+                    setSelectedLayerIds(ids);
+                  } else if (mode === 'add') {
+                    setSelectedLayerIds((prev) => Array.from(new Set([...prev, ...ids])));
+                  } else {
+                    const rm = new Set(ids);
+                    setSelectedLayerIds((prev) => prev.filter((id) => !rm.has(id)));
+                  }
+                }}
               />
+
+              {/* Clean Empty Photoshop 2025 Start Workspace when 0 sheets are open */}
+              {docs.length === 0 && (
+                <div className="absolute inset-0 z-30 bg-[#181818] flex flex-col items-center justify-center p-6 select-none">
+                  <div className="max-w-md w-full rounded-lg border border-white/10 bg-[#252526] p-7 text-center shadow-2xl space-y-5">
+                    <div className="space-y-1.5">
+                      <h2 className="text-base font-semibold text-white tracking-tight">
+                        RapidAlbum Studio
+                      </h2>
+                      <p className="text-xs text-zinc-400">
+                        Create a new 36×12 album spread or open a PSD template folder to begin.
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSheetModalMode('new');
+                          setSheetSizeOpen(true);
+                        }}
+                        className="px-4 py-2 rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] text-xs font-semibold transition-colors"
+                      >
+                        New Sheet (Ctrl+N)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenPsdFolder}
+                        className="px-4 py-2 rounded bg-[#2D2D30] hover:bg-white/15 border border-white/15 text-zinc-100 text-xs font-medium transition-colors"
+                      >
+                        Open File / Folder
+                      </button>
+                    </div>
+                    <div className="text-[10.5px] text-zinc-500">
+                      Press <span className="font-mono-tabular text-zinc-300">Tab</span> anytime to toggle clean fullscreen workspace
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Subtle Toasts */}
               {toasts.length > 0 && (
@@ -4883,7 +7417,39 @@ export default function App() {
             </div>
           </div>
 
-          {/* Bottom Filmstrip & Assets Dock (sits flush next to full-height Right Sidebar!) */}
+          {/* Bottom Filmstrip & Assets Dock (collapsible + draggable ns-resize splitter!) */}
+          {!fullscreenClean && (
+            <div className="shrink-0 flex flex-col border-t border-white/10 bg-[#1E1E1E]">
+              <div
+                onPointerDown={(e) => {
+                  if (bottomCollapsed) return;
+                  const startY = e.clientY;
+                  const startH = bottomHeight;
+                  const onMove = (me: PointerEvent) => {
+                    const nextH = Math.max(92, Math.min(380, startH + (startY - me.clientY)));
+                    setBottomHeight(nextH);
+                  };
+                  const onUp = () => {
+                    window.removeEventListener('pointermove', onMove);
+                    window.removeEventListener('pointerup', onUp);
+                  };
+                  window.addEventListener('pointermove', onMove);
+                  window.addEventListener('pointerup', onUp);
+                }}
+                className="h-[22px] shrink-0 px-2 bg-[#252526] border-b border-white/10 flex items-center justify-between cursor-ns-resize select-none"
+              >
+                <button
+                  type="button"
+                  onClick={() => setBottomCollapsed((v) => !v)}
+                  className="text-[10.5px] font-medium text-zinc-300 hover:text-white flex items-center gap-1"
+                >
+                  <span>{bottomCollapsed ? '▸' : '▾'}</span>
+                  <span>Photo Grid &amp; Studio Assets</span>
+                </button>
+                <span className="text-[9.5px] text-zinc-500">Drag edge to resize</span>
+              </div>
+              {!bottomCollapsed && (
+                <div style={{ height: bottomHeight }} className="min-h-0 flex flex-col overflow-hidden">
           <BottomDock
             photos={photos}
             selectedPhotoIds={selectedPhotoIds}
@@ -4942,11 +7508,54 @@ export default function App() {
             onPFixPaste={handlePFixPaste}
             onPFixBatchProcess={() => void handlePFixBatchProcess()}
             onPFixLoadCubeLut={(file) => void handlePFixLoadCubeLut(file)}
+            onApplySkinFix={(settings) => void handleApplySkinFix(settings)}
           />
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* FULL-HEIGHT Right Split Panel: PSD Templates + Layers + Photoshop Footer */}
-        <aside className="w-[320px] shrink-0 h-full flex flex-col border-l border-white/10 bg-[#18181B] min-h-0">
+        {/* Right Dock Collapse Handle & Drag Splitter (ew-resize) */}
+        {!fullscreenClean && (
+          <div
+            onPointerDown={(e) => {
+              if (rightCollapsed) return;
+              const startX = e.clientX;
+              const startW = rightWidth;
+              const onMove = (me: PointerEvent) => {
+                const nextW = Math.max(220, Math.min(520, startW + (startX - me.clientX)));
+                setRightWidth(nextW);
+              };
+              const onUp = () => {
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onUp);
+              };
+              window.addEventListener('pointermove', onMove);
+              window.addEventListener('pointerup', onUp);
+            }}
+            className="w-2.5 shrink-0 bg-[#1E1E1E] hover:bg-[#3A3A40] border-l border-white/10 flex items-center justify-center cursor-ew-resize select-none"
+          >
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setRightCollapsed((v) => !v);
+              }}
+              title={rightCollapsed ? 'Expand Right Dock' : 'Collapse Right Dock'}
+              className="text-[9px] text-zinc-400 hover:text-white cursor-pointer"
+            >
+              {rightCollapsed ? '◂' : '▸'}
+            </button>
+          </div>
+        )}
+
+        {/* FULL-HEIGHT Right Split Panel: PSD Templates + Layers / History */}
+        {!fullscreenClean && !rightCollapsed && (
+        <aside
+          style={{ width: rightWidth }}
+          className="shrink-0 h-full flex flex-col border-l border-white/10 bg-[#1E1E1E] min-h-0"
+        >
           <TemplatePanel
             templates={templates}
             layouts={layouts}
@@ -4972,13 +7581,54 @@ export default function App() {
             onInsertLayout={(layout) => void handleInsertLayout(layout)}
           />
 
+          <div className="h-[24px] shrink-0 bg-[#252526] border-y border-white/10 flex items-center px-1 gap-1 select-none">
+            <button
+              type="button"
+              onClick={() => setRightBottomTab('layers')}
+              className={`px-2 py-0.5 rounded text-[10.5px] font-medium ${
+                rightBottomTab === 'layers'
+                  ? 'bg-[#2D2D30] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Layers
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightBottomTab('history')}
+              className={`px-2 py-0.5 rounded text-[10.5px] font-medium ${
+                rightBottomTab === 'history'
+                  ? 'bg-[#2D2D30] text-[#E5A93C]'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              History ({historyPast.length})
+            </button>
+          </div>
+
+          {rightBottomTab === 'history' ? (
+            <div className="flex-1 min-h-0">
+              <HistoryPanel
+                past={historyPast}
+                future={historyFuture}
+                currentLabel={sheet.title}
+                onUndo={handleUndo}
+                onRedo={handleRedo}
+                onJumpToPast={handleJumpToPastHistory}
+                onJumpToFuture={handleJumpToFutureHistory}
+              />
+            </div>
+          ) : (
           <LayersPanel
             layers={sheet.layers}
             selectedLayerIds={selectedLayerIds}
             selectedClipTarget={selectedClipTarget}
+            activeEditTarget={activeEditTarget}
             soloMaskLayerId={soloMaskLayerId}
+            liveMaskThumbs={liveMaskThumbs}
             onSelectLayer={handleSelectLayerPanel}
             onSelectClipPhoto={handleSelectClipPhoto}
+            onSelectEditTarget={handleSelectEditTarget}
             onSelectMaskTarget={handleSelectMaskTarget}
             onToggleSoloMask={(id) =>
               setSoloMaskLayerId((prev) => (prev === id ? null : id))
@@ -4991,6 +7641,7 @@ export default function App() {
             onUpdateColorOverlay={handleUpdateColorOverlay}
             onCommitHistory={commitHistoryNow}
             onReorderLayer={handleReorderLayer}
+            onReorderTree={handleReorderTree}
             onSetLayersLabelColor={handleSetLayersLabelColor}
             onDropPhotoOnSlot={handleDropPhotoOnSlot}
             activeGroupKey={activeGroupKey}
@@ -5005,7 +7656,7 @@ export default function App() {
                   { layerMaskEnabled: target.layerMaskEnabled === false },
                   true
                 );
-              } else if (action === 'delete' || action === 'apply') {
+              } else if (action === 'delete') {
                 handleUpdateLayer(
                   layerId,
                   {
@@ -5013,10 +7664,54 @@ export default function App() {
                     layerMaskSrc: undefined,
                     maskBrushStrokes: [],
                     layerMaskEnabled: true,
+                    layerMaskInverted: false,
+                    layerMaskOffsetX: 0,
+                    layerMaskOffsetY: 0,
                   },
                   true
                 );
+                setActiveEditTarget('layer');
                 if (soloMaskLayerId === layerId) setSoloMaskLayerId(null);
+                pushToast('Layer Mask deleted (original pixels preserved).', 'info');
+              } else if (action === 'apply') {
+                void bakeLayerMaskIntoPixels(target).then((baked) => {
+                  if (baked) {
+                    handleUpdateLayer(
+                      layerId,
+                      {
+                        imageSrc: baked.bakedUrl,
+                        nativeSrc: baked.bakedUrl,
+                        smartObjectKey: baked.smartObjectKey,
+                        naturalWidth: baked.width,
+                        naturalHeight: baked.height,
+                        pfixOriginalSrc: baked.bakedUrl,
+                        pfixPreviewSrc: undefined,
+                        hasLayerMask: false,
+                        layerMaskSrc: undefined,
+                        maskBrushStrokes: [],
+                        layerMaskEnabled: true,
+                        layerMaskInverted: false,
+                        layerMaskOffsetX: 0,
+                        layerMaskOffsetY: 0,
+                      },
+                      true
+                    );
+                    pushToast('Layer Mask permanently baked into layer pixels.', 'success');
+                  } else {
+                    handleUpdateLayer(
+                      layerId,
+                      {
+                        hasLayerMask: false,
+                        layerMaskSrc: undefined,
+                        maskBrushStrokes: [],
+                        layerMaskEnabled: true,
+                      },
+                      true
+                    );
+                  }
+                  setActiveEditTarget('layer');
+                  if (soloMaskLayerId === layerId) setSoloMaskLayerId(null);
+                });
               }
             }}
             onNewEmptyLayer={handleNewEmptyLayer}
@@ -5091,7 +7786,9 @@ export default function App() {
             onDeleteSelected={handleDeleteSelected}
             onOpenSmartObject={handleOpenSmartObject}
           />
+          )}
         </aside>
+        )}
       </div>
 
       {/* Right-click Layer Stack Context Menu */}
@@ -5103,6 +7800,7 @@ export default function App() {
         selectedCount={selectedLayerIds.length}
         canSwapTwo={Boolean(swappablePair)}
         hasCopiedStyle={Boolean(copiedStyle)}
+        mergeLabel={dynamicMergeLabel}
         stackedLayers={stackedLayers}
         selectedClipTarget={selectedClipTarget}
         onClose={() => setContextMenu((prev) => ({ ...prev, visible: false }))}
@@ -5188,14 +7886,29 @@ export default function App() {
         );
       })()}
 
-      {/* Photoshop Adjustment Layer Dialog */}
+      {/* Photoshop Adjustment Layer Properties Panel */}
       {adjustmentModalLayerId && (() => {
         const target = sheet.layers.find((l) => l.id === adjustmentModalLayerId);
         if (!target || !target.adjustment) return null;
+        const idx = sheet.layers.findIndex((l) => l.id === target.id);
+        const belowLayer = [...sheet.layers.slice(0, Math.max(0, idx))]
+          .reverse()
+          .find(
+            (l) =>
+              l.visible &&
+              ((l.type === 'image' && l.imageSrc) ||
+                (l.type === 'clip_box' && l.clippedPhoto?.src))
+          );
+        const previewImageSrc = belowLayer
+          ? belowLayer.type === 'image'
+            ? belowLayer.pfixPreviewSrc || belowLayer.imageSrc
+            : belowLayer.clippedPhoto?.pfixPreviewSrc || belowLayer.clippedPhoto?.src
+          : null;
         return (
           <AdjustmentModal
             open={true}
             layer={target}
+            previewImageSrc={previewImageSrc}
             onUpdate={(adj) => handleUpdateLayer(target.id, { adjustment: adj }, true)}
             onClose={() => setAdjustmentModalLayerId(null)}
           />

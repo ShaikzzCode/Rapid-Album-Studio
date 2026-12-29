@@ -20,7 +20,7 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
   onApply,
   onCreateNew,
 }) => {
-  const [title, setTitle] = useState('Spread 01');
+  const [title, setTitle] = useState('Untitled-1');
   const [widthIn, setWidthIn] = useState(spec.widthInches);
   const [heightIn, setHeightIn] = useState(spec.heightInches);
   const [dpi, setDpi] = useState(spec.dpi);
@@ -28,12 +28,16 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setWidthIn(spec.widthInches);
-      setHeightIn(spec.heightInches);
-      setDpi(spec.dpi);
       if (mode === 'new') {
-        setTitle(`Spread ${String(Math.floor(Math.random() * 89 + 10))}`);
+        setTitle('Untitled-1');
+        setWidthIn(36);
+        setHeightIn(12);
+        setDpi(250);
         setBgColor('#ffffff');
+      } else {
+        setWidthIn(spec.widthInches);
+        setHeightIn(spec.heightInches);
+        setDpi(spec.dpi);
       }
     }
   }, [open, spec, mode]);

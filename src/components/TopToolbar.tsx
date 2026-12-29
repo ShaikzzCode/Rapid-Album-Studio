@@ -24,6 +24,8 @@ import {
 import {
   AlbumLayer,
   BrushSettings,
+  ShapeKind,
+  ShapeToolOptions,
   SheetSpec,
   ToolMode,
 } from '../types/album';
@@ -80,6 +82,31 @@ interface TopToolbarProps {
   onAddText: () => void;
   onExportPsd: () => void;
   onExportJpg: () => void;
+  autoSelect?: boolean;
+  autoSelectTarget?: 'layer' | 'group';
+  onChangeAutoSelect?: (val: boolean) => void;
+  onChangeAutoSelectTarget?: (target: 'layer' | 'group') => void;
+  wandOptions?: {
+    sampleSize: 1 | 3 | 5 | 11;
+    tolerance: number;
+    contiguous: boolean;
+    antiAlias: boolean;
+    sampleAllLayers?: boolean;
+    autoEnhance?: boolean;
+    objectFinder?: boolean;
+  };
+  onChangeWandOptions?: (patch: Partial<{
+    sampleSize: 1 | 3 | 5 | 11;
+    tolerance: number;
+    contiguous: boolean;
+    antiAlias: boolean;
+    sampleAllLayers: boolean;
+    autoEnhance: boolean;
+    objectFinder: boolean;
+  }>) => void;
+  onSelectSubject?: () => void;
+  shapeOptions?: ShapeToolOptions;
+  onChangeShapeOptions?: (patch: Partial<ShapeToolOptions>) => void;
 }
 
 export const TopToolbar: React.FC<TopToolbarProps> = ({
@@ -132,6 +159,25 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onAddText,
   onExportPsd,
   onExportJpg,
+  autoSelect = true,
+  autoSelectTarget = 'layer',
+  onChangeAutoSelect,
+  onChangeAutoSelectTarget,
+  wandOptions = { sampleSize: 1, tolerance: 32, contiguous: true, antiAlias: true, sampleAllLayers: false, autoEnhance: true, objectFinder: true },
+  onChangeWandOptions,
+  onSelectSubject,
+  shapeOptions = {
+    kind: 'rounded_rect',
+    fillColor: '#e5a93c',
+    fillEnabled: true,
+    strokeColor: '#ffffff',
+    strokeWidth: 0,
+    strokeDash: 'solid',
+    cornerRadius: 24,
+    polygonSides: 6,
+    starIndent: 0,
+  },
+  onChangeShapeOptions,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [activeCaptionCat, setActiveCaptionCat] = useState<string>(CAPTION_CATEGORIES[0].id);
@@ -372,8 +418,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* Row 2: Contextual Photoshop Tool Options Bar */}
-      <div className="h-10 flex items-center justify-between gap-3 px-3 overflow-x-auto bg-[#1b1b1f]">
-        <div className="flex items-center gap-2.5 shrink-0">
+      <div className="min-h-10 py-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 overflow-visible bg-[#1b1b1f]">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {(tool === 'brush' || tool === 'eraser') && (
             <>
               <span className="text-[11px] font-semibold text-[#E5A93C]">
@@ -548,6 +594,32 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           {tool === 'move' && (
             <>
               <span className="text-[11px] font-medium text-zinc-300">Move</span>
+              <div className="flex items-center gap-1.5 border-l border-white/10 pl-2">
+                <label
+                  title="Auto-select top layer or group under cursor; drag empty workspace to rubber-band select"
+                  className="flex items-center gap-1 text-[10.5px] text-zinc-200 cursor-pointer select-none whitespace-nowrap"
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoSelect}
+                    onChange={(e) => onChangeAutoSelect?.(e.target.checked)}
+                    className="w-3 h-3 accent-[#E5A93C] rounded cursor-pointer"
+                  />
+                  <span>Auto-Select:</span>
+                </label>
+                <select
+                  value={autoSelectTarget}
+                  disabled={!autoSelect}
+                  onChange={(e) =>
+                    onChangeAutoSelectTarget?.(e.target.value as 'layer' | 'group')
+                  }
+                  title="Auto-Select target mode (Layer or Group)"
+                  className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1 py-0.5 outline-none disabled:opacity-40"
+                >
+                  <option value="layer">Layer</option>
+                  <option value="group">Group</option>
+                </select>
+              </div>
               <div className="flex items-center gap-0.5 border-l border-white/10 pl-2">
                 <button
                   onClick={() => onAlignLayer('left')}
@@ -822,6 +894,299 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                 />
                 <span>px</span>
               </label>
+            </div>
+          )}
+
+          {(tool === 'object_select' ||
+            tool === 'quick_select' ||
+            tool === 'magic_wand') && (
+            <div className="flex flex-wrap items-center gap-2 border-l border-white/10 pl-2">
+              <span className="text-[11px] font-semibold text-[#E5A93C] whitespace-nowrap">
+                {tool === 'object_select'
+                  ? 'Object Select'
+                  : tool === 'quick_select'
+                  ? 'Quick Select'
+                  : 'Magic Wand'}
+              </span>
+              <div className="flex items-center bg-[#111114] border border-white/10 rounded p-0.5 gap-0.5">
+                {([
+                  ['replace', 'New'],
+                  ['add', 'Add'],
+                  ['subtract', 'Sub'],
+                  ['intersect', 'Int'],
+                ] as const).map(([op, lbl]) => (
+                  <button
+                    key={op}
+                    type="button"
+                    onClick={() => onChangeSelectionOp?.(op)}
+                    title={`${lbl} selection mode (Shift=Add, Alt=Subtract, Shift+Alt=Intersect)`}
+                    className={`px-1.5 py-0.5 text-[10px] rounded-sm transition-colors ${
+                      selectionCombineOp === op
+                        ? 'bg-[#E5A93C] text-[#0D0D0F] font-semibold'
+                        : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              {tool === 'magic_wand' && (
+                <>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                    <span>Sample</span>
+                    <select
+                      value={wandOptions.sampleSize}
+                      onChange={(e) =>
+                        onChangeWandOptions?.({
+                          sampleSize: Number(e.target.value) as 1 | 3 | 5 | 11,
+                        })
+                      }
+                      className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1 py-0.5 outline-none"
+                    >
+                      <option value={1}>Point</option>
+                      <option value={3}>3×3</option>
+                      <option value={5}>5×5</option>
+                      <option value={11}>11×11</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                    <span>Tol</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={255}
+                      value={wandOptions.tolerance}
+                      onChange={(e) =>
+                        onChangeWandOptions?.({
+                          tolerance: Math.max(0, Math.min(255, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-11 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={wandOptions.contiguous}
+                      onChange={(e) =>
+                        onChangeWandOptions?.({ contiguous: e.target.checked })
+                      }
+                      className="w-3 h-3 accent-[#E5A93C]"
+                    />
+                    <span>Contiguous</span>
+                  </label>
+                </>
+              )}
+
+              {tool === 'quick_select' && (
+                <>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                    <span>Size</span>
+                    <input
+                      type="number"
+                      min={4}
+                      max={400}
+                      value={Math.min(400, Math.max(4, brushSettings.size))}
+                      onChange={(e) =>
+                        onChangeBrush({
+                          size: Math.max(4, Math.min(400, Number(e.target.value) || 24)),
+                        })
+                      }
+                      className="w-11 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={wandOptions.autoEnhance ?? true}
+                      onChange={(e) =>
+                        onChangeWandOptions?.({ autoEnhance: e.target.checked })
+                      }
+                      className="w-3 h-3 accent-[#E5A93C]"
+                    />
+                    <span>Auto-Enhance</span>
+                  </label>
+                </>
+              )}
+
+              {tool === 'object_select' && (
+                <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={wandOptions.objectFinder ?? true}
+                    onChange={(e) =>
+                      onChangeWandOptions?.({ objectFinder: e.target.checked })
+                    }
+                    className="w-3 h-3 accent-[#E5A93C]"
+                  />
+                  <span>Object Finder</span>
+                </label>
+              )}
+
+              <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={wandOptions.antiAlias}
+                  onChange={(e) =>
+                    onChangeWandOptions?.({ antiAlias: e.target.checked })
+                  }
+                  className="w-3 h-3 accent-[#E5A93C]"
+                />
+                <span>Anti-alias</span>
+              </label>
+
+              <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={wandOptions.sampleAllLayers ?? false}
+                  onChange={(e) =>
+                    onChangeWandOptions?.({ sampleAllLayers: e.target.checked })
+                  }
+                  className="w-3 h-3 accent-[#E5A93C]"
+                />
+                <span>All Layers</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={onSelectSubject}
+                title="Automatically detect & select the main foreground subject"
+                className="px-2 py-0.5 text-[10px] font-semibold bg-[#2a2a33] hover:bg-[#E5A93C] hover:text-[#0D0D0F] text-zinc-100 border border-white/15 rounded transition-colors whitespace-nowrap"
+              >
+                Select Subject
+              </button>
+            </div>
+          )}
+
+          {tool === 'shape' && (
+            <div className="flex flex-wrap items-center gap-2 border-l border-white/10 pl-2">
+              <span className="text-[11px] font-semibold text-[#E5A93C] whitespace-nowrap">
+                Shape (U)
+              </span>
+              <select
+                value={shapeOptions.kind}
+                onChange={(e) =>
+                  onChangeShapeOptions?.({ kind: e.target.value as ShapeKind })
+                }
+                title="Select shape sub-tool"
+                className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1.5 py-0.5 outline-none"
+              >
+                <option value="rect">Rectangle</option>
+                <option value="rounded_rect">Rounded Rect</option>
+                <option value="ellipse">Ellipse</option>
+                <option value="triangle">Triangle</option>
+                <option value="polygon">Polygon / Star</option>
+                <option value="line">Line</option>
+                <option value="heart">Heart</option>
+                <option value="badge">Wedding Badge</option>
+              </select>
+              <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={shapeOptions.fillEnabled}
+                  onChange={(e) => onChangeShapeOptions?.({ fillEnabled: e.target.checked })}
+                  className="w-3 h-3 accent-[#E5A93C]"
+                />
+                <span>Fill</span>
+              </label>
+              <input
+                type="color"
+                value={shapeOptions.fillColor}
+                disabled={!shapeOptions.fillEnabled}
+                onChange={(e) => onChangeShapeOptions?.({ fillColor: e.target.value })}
+                title="Shape fill color"
+                className="w-5 h-5 rounded border border-white/25 bg-transparent cursor-pointer disabled:opacity-35"
+              />
+              <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                <span>Stroke</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={80}
+                  value={shapeOptions.strokeWidth}
+                  onChange={(e) =>
+                    onChangeShapeOptions?.({
+                      strokeWidth: Math.max(0, Math.min(80, Number(e.target.value) || 0)),
+                    })
+                  }
+                  className="w-10 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                />
+              </label>
+              <input
+                type="color"
+                value={shapeOptions.strokeColor}
+                onChange={(e) => onChangeShapeOptions?.({ strokeColor: e.target.value })}
+                title="Shape stroke color"
+                className="w-5 h-5 rounded border border-white/25 bg-transparent cursor-pointer"
+              />
+              <select
+                value={shapeOptions.strokeDash}
+                onChange={(e) =>
+                  onChangeShapeOptions?.({
+                    strokeDash: e.target.value as 'solid' | 'dashed' | 'dotted',
+                  })
+                }
+                className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1 py-0.5 outline-none"
+              >
+                <option value="solid">Solid</option>
+                <option value="dashed">Dashed</option>
+                <option value="dotted">Dotted</option>
+              </select>
+              {shapeOptions.kind === 'rounded_rect' && (
+                <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                  <span>R</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={400}
+                    value={shapeOptions.cornerRadius}
+                    onChange={(e) =>
+                      onChangeShapeOptions?.({
+                        cornerRadius: Math.max(0, Math.min(400, Number(e.target.value) || 0)),
+                      })
+                    }
+                    className="w-11 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                  />
+                </label>
+              )}
+              {shapeOptions.kind === 'polygon' && (
+                <>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                    <span>Sides</span>
+                    <input
+                      type="number"
+                      min={3}
+                      max={12}
+                      value={shapeOptions.polygonSides}
+                      onChange={(e) =>
+                        onChangeShapeOptions?.({
+                          polygonSides: Math.max(3, Math.min(12, Number(e.target.value) || 6)),
+                        })
+                      }
+                      className="w-9 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
+                    <span>Star%</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={80}
+                      value={shapeOptions.starIndent}
+                      onChange={(e) =>
+                        onChangeShapeOptions?.({
+                          starIndent: Math.max(0, Math.min(80, Number(e.target.value) || 0)),
+                        })
+                      }
+                      className="w-10 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
+                    />
+                  </label>
+                </>
+              )}
+              <span className="text-[10px] text-zinc-500 whitespace-nowrap">
+                Drag on sheet to draw clipping-ready vector shape
+              </span>
             </div>
           )}
 

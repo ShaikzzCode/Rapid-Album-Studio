@@ -24,13 +24,6 @@ export function registerSmartObjectBuffer(
   bitmap?: ImageBitmap | null
 ): SmartObjectBufferEntry {
   const existing = registry.get(key);
-  if (existing && existing.objectUrl !== objectUrl && existing.objectUrl.startsWith('blob:')) {
-    try {
-      URL.revokeObjectURL(existing.objectUrl);
-    } catch {
-      // ignore
-    }
-  }
   const entry: SmartObjectBufferEntry = {
     key,
     objectUrl,

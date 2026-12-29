@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDownToLine,
   ArrowLeftRight,
@@ -35,7 +36,14 @@ export type ContextMenuAction =
   | 'release_clip'
   | 'clear_box'
   | 'toggle_smart'
+  | 'convert_smart'
+  | 'rasterize_smart'
+  | 'new_smart_copy'
+  | 'convert_to_layers'
   | 'edit_smart'
+  | 'merge_smart'
+  | 'merge_visible'
+  | 'stamp_visible'
   | 'toggle_clip_mask'
   | 'toggle_lock'
   | 'copy_style'
@@ -54,6 +62,7 @@ interface ContextMenuProps {
   selectedCount: number;
   canSwapTwo: boolean;
   hasCopiedStyle?: boolean;
+  mergeLabel?: string;
   stackedLayers: AlbumLayer[];
   selectedClipTarget?: 'slot' | 'photo';
   onClose: () => void;
@@ -72,6 +81,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   selectedCount,
   canSwapTwo,
   hasCopiedStyle = false,
+  mergeLabel = 'Merge Down',
   stackedLayers,
   selectedClipTarget = 'slot',
   onClose,
@@ -96,15 +106,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const isClipBox = layer.type === 'clip_box';
   const canRound = layer.type === 'clip_box' || layer.type === 'image' || selectedCount > 1;
 
-  const menuX = Math.min(x, window.innerWidth - 265);
-  const menuY = Math.min(y, window.innerHeight - 540);
+  const menuX = Math.max(8, Math.min(x, window.innerWidth - 268));
+  const menuY = Math.max(8, Math.min(y, window.innerHeight - 460));
 
   const itemClass =
     'w-full flex items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] disabled:opacity-35 disabled:pointer-events-none transition-colors';
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50"
+      className="fixed inset-0 z-[99980]"
       onMouseDown={onClose}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -112,11 +122,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }}
     >
       <div
-        style={{ left: menuX, top: Math.max(8, menuY) }}
+        style={{ position: 'fixed', left: menuX, top: menuY, zIndex: 99981 }}
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => e.preventDefault()}
-        className="fixed z-50 w-64 py-1.5 bg-[#1F1F24] border border-white/15 rounded-md shadow-[0_16px_42px_rgba(0,0,0,0.82)] max-h-[86vh] overflow-y-auto"
+        className="fixed w-64 py-1.5 bg-[#1F1F24] border border-white/15 rounded-md shadow-[0_16px_42px_rgba(0,0,0,0.82)] max-h-[86vh] overflow-y-auto"
       >
         {/* Dynamic SWAP option when 2 image / clip_box layers are selected! */}
         {canSwapTwo && (
@@ -468,35 +478,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
             <button
               className={itemClass}
-              disabled={!layer.clippedPhoto && !(layer.type === 'image' && layer.imageSrc)}
-              onClick={() => {
-                onAction('toggle_smart');
-                onClose();
-              }}
-            >
-              <span className="flex items-center gap-2.5">
-                <Box className="w-3.5 h-3.5" />
-                {layer.clippedPhoto?.isSmartObject || layer.isSmartObject
-                  ? 'Convert to Normal Layer'
-                  : 'Convert to Smart Object'}
-              </span>
-            </button>
-            {(layer.clippedPhoto?.isSmartObject || layer.isSmartObject) && (
-              <button
-                className={itemClass}
-                onClick={() => {
-                  onAction('edit_smart');
-                  onClose();
-                }}
-              >
-                <span className="flex items-center gap-2.5 text-sky-300">
-                  <Box className="w-3.5 h-3.5" />
-                  Edit Smart Object Contents
-                </span>
-              </button>
-            )}
-            <button
-              className={itemClass}
               disabled={!layer.clippedPhoto}
               onClick={() => {
                 onAction('release_clip');
@@ -523,6 +504,123 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             </button>
           </>
         )}
+
+        {/* Smart Object & Merge Engine (Photoshop 2025) */}
+        {!isBg && (
+          <>
+            <div className="my-1 border-t border-white/10" />
+            {layer.isSmartObject || layer.clippedPhoto?.isSmartObject ? (
+              <>
+                <button
+                  className={itemClass}
+                  onClick={() => {
+                    onAction('edit_smart');
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2.5 text-sky-300">
+                    <Box className="w-3.5 h-3.5" />
+                    Edit Smart Object Contents
+                  </span>
+                </button>
+                <button
+                  className={itemClass}
+                  onClick={() => {
+                    onAction('new_smart_copy');
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Copy className="w-3.5 h-3.5 text-sky-300" />
+                    New Smart Object via Copy
+                  </span>
+                </button>
+                {(layer.smartObjectData?.layers?.length || layer.clippedPhoto?.isSmartObject) && (
+                  <button
+                    className={itemClass}
+                    onClick={() => {
+                      onAction('convert_to_layers');
+                      onClose();
+                    }}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Layers className="w-3.5 h-3.5 text-[#E5A93C]" />
+                      Convert to Layers
+                    </span>
+                  </button>
+                )}
+                <button
+                  className={itemClass}
+                  onClick={() => {
+                    onAction('rasterize_smart');
+                    onClose();
+                  }}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Box className="w-3.5 h-3.5" />
+                    Rasterize Smart Object
+                  </span>
+                </button>
+              </>
+            ) : (
+              <button
+                className={itemClass}
+                onClick={() => {
+                  onAction('convert_smart');
+                  onClose();
+                }}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Box className="w-3.5 h-3.5 text-sky-300" />
+                  Convert to Smart Object
+                </span>
+              </button>
+            )}
+          </>
+        )}
+
+        <div className="my-1 border-t border-white/10" />
+
+        <button
+          className={itemClass}
+          disabled={isBg && selectedCount < 2}
+          onClick={() => {
+            onAction('merge_smart');
+            onClose();
+          }}
+        >
+          <span className="flex items-center gap-2.5">
+            <Layers className="w-3.5 h-3.5" />
+            {mergeLabel}
+          </span>
+          <span className="text-[9px] font-mono-tabular opacity-70">Ctrl+E</span>
+        </button>
+        <button
+          className={itemClass}
+          onClick={() => {
+            onAction('merge_visible');
+            onClose();
+          }}
+        >
+          <span className="flex items-center gap-2.5">
+            <Layers className="w-3.5 h-3.5" />
+            Merge Visible
+          </span>
+          <span className="text-[9px] font-mono-tabular opacity-70">Ctrl+Shift+E</span>
+        </button>
+        <button
+          className={itemClass}
+          onClick={() => {
+            onAction('stamp_visible');
+            onClose();
+          }}
+        >
+          <span className="flex items-center gap-2.5">
+            <Copy className="w-3.5 h-3.5 text-emerald-400" />
+            Stamp Visible
+          </span>
+          <span className="text-[9px] font-mono-tabular opacity-70">Ctrl+Shift+Alt+E</span>
+        </button>
 
         <div className="my-1 border-t border-white/10" />
 
@@ -589,6 +687,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

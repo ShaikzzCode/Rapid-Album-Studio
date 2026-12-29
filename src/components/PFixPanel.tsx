@@ -21,6 +21,11 @@ import {
   PFixPhotoEffect,
   PFixSettings,
 } from '../utils/pfixEngine';
+import {
+  DEFAULT_SKIN_FIX,
+  SKIN_FIX_PRESETS,
+  SkinFixSettings,
+} from '../utils/skinFixEngine';
 
 export type PFixInteractiveTool =
   | 'none'
@@ -51,6 +56,7 @@ interface PFixPanelProps {
   onPaste: () => void;
   onBatchProcess: () => void;
   onLoadCubeLut: (file: File) => void;
+  onApplySkinFix?: (settings: SkinFixSettings) => void;
 }
 
 const PFixPanelInner: React.FC<PFixPanelProps> = ({
@@ -75,8 +81,10 @@ const PFixPanelInner: React.FC<PFixPanelProps> = ({
   onPaste,
   onBatchProcess,
   onLoadCubeLut,
+  onApplySkinFix,
 }) => {
-  const [mode, setMode] = useState<'correction' | 'retouch' | 'bg'>('correction');
+  const [mode, setMode] = useState<'correction' | 'retouch' | 'bg' | 'skin'>('correction');
+  const [skinSettings, setSkinSettings] = useState<SkinFixSettings>(DEFAULT_SKIN_FIX);
   const lutInputRef = useRef<HTMLInputElement>(null);
 
   const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
@@ -113,6 +121,7 @@ const PFixPanelInner: React.FC<PFixPanelProps> = ({
               ['correction', 'Image Correction'],
               ['retouch', 'Retouching'],
               ['bg', 'BG Remove'],
+              ['skin', 'Skin FIX'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -789,7 +798,7 @@ const PFixPanelInner: React.FC<PFixPanelProps> = ({
             </div>
           </div>
         </div>
-      ) : (
+      ) : mode === 'bg' ? (
         <div className="flex-1 min-h-0 px-4 py-3 flex items-center gap-4 flex-wrap overflow-y-auto">
           <button
             type="button"
@@ -900,6 +909,117 @@ const PFixPanelInner: React.FC<PFixPanelProps> = ({
             <RotateCcw className="w-3.5 h-3.5" />
             Restore Original BG
           </button>
+        </div>
+      ) : (
+        <div className="flex-1 min-h-0 px-3 py-1.5 flex flex-col gap-1.5 overflow-x-auto overflow-y-auto">
+          {/* Top Presets & Actions Row */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] font-semibold text-[#E5A93C] mr-1">Skin FIX:</span>
+              {SKIN_FIX_PRESETS.map((pr) => (
+                <button
+                  key={pr.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => setSkinSettings((prev) => ({ ...prev, ...pr.patch }))}
+                  className={actionBtn}
+                >
+                  {pr.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => setSkinSettings((prev) => ({ ...prev, showMask: !prev.showMask }))}
+                className={`px-2 py-1 text-[10px] font-semibold rounded border transition-colors ${
+                  skinSettings.showMask
+                    ? 'bg-cyan-500/25 border-cyan-400 text-cyan-200'
+                    : 'bg-[#202026] border-white/10 text-zinc-300 hover:bg-white/10'
+                }`}
+                title="Preview auto-detected YCbCr + HSV skin mask (protects eyes, hair, jewelry)"
+              >
+                {skinSettings.showMask ? 'Hide Mask' : 'Show Mask'}
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => setSkinSettings(DEFAULT_SKIN_FIX)}
+                className={actionBtn}
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                disabled={disabled || isBusy}
+                onClick={() => onApplySkinFix?.({ ...skinSettings, showMask: false })}
+                className="flex items-center gap-1 px-3 py-1 text-[10.5px] font-semibold rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] disabled:opacity-35"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isBusy ? 'Smoothing…' : 'Apply Skin FIX'}
+              </button>
+            </div>
+          </div>
+
+          {/* Portraiture Controls Grid */}
+          <div className="grid grid-cols-5 gap-x-3 gap-y-1.5 text-[10px] min-w-[760px]">
+            {(
+              [
+                ['Fine', 'fine', 0, 100],
+                ['Medium', 'medium', 0, 100],
+                ['Large', 'large', 0, 100],
+                ['Feather', 'feather', 0, 100],
+                ['Opacity', 'maskOpacity', 0, 100],
+                ['Threshold', 'threshold', 0, 100],
+                ['Texture', 'texture', 0, 100],
+                ['Warmth', 'warmth', -50, 50],
+                ['Brightness', 'brightness', -50, 50],
+                ['Contrast', 'contrast', -50, 50],
+              ] as const
+            ).map(([label, key, min, max]) => {
+              const val = skinSettings[key];
+              return (
+                <div key={key} className="flex items-center gap-1 bg-[#1b1b20] px-1.5 py-1 rounded border border-white/8">
+                  <span className="text-zinc-400 w-12 shrink-0 truncate">{label}</span>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() =>
+                      setSkinSettings((p) => ({ ...p, [key]: clamp(p[key] - 5, min, max) }))
+                    }
+                    className={matrixBtn}
+                  >
+                    −
+                  </button>
+                  <input
+                    type="range"
+                    min={min}
+                    max={max}
+                    disabled={disabled}
+                    value={val}
+                    onChange={(e) =>
+                      setSkinSettings((p) => ({ ...p, [key]: Number(e.target.value) }))
+                    }
+                    className="studio-slider flex-1 min-w-0"
+                  />
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() =>
+                      setSkinSettings((p) => ({ ...p, [key]: clamp(p[key] + 5, min, max) }))
+                    }
+                    className={matrixBtn}
+                  >
+                    +
+                  </button>
+                  <span className="w-7 text-right font-mono-tabular text-[#E5A93C] shrink-0">
+                    {val}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

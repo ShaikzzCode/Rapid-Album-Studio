@@ -115,6 +115,7 @@ export type AdjustmentType =
   | 'levels'
   | 'curves'
   | 'exposure'
+  | 'vibrance'
   | 'hue-saturation'
   | 'color-balance'
   | 'black-white'
@@ -124,26 +125,38 @@ export interface AdjustmentLayerConfig {
   kind: AdjustmentType;
   // Brightness / Contrast
   brightness?: number; // -150..150
-  contrast?: number; // -50..100
+  contrast?: number; // -100..100
   // Levels
   blackPoint?: number; // 0..253
-  gamma?: number; // 0.1..9.99
+  gamma?: number; // 0.10..9.99
   whitePoint?: number; // 2..255
+  outBlackPoint?: number; // 0..255
+  outWhitePoint?: number; // 0..255
+  levelsChannel?: 'rgb' | 'r' | 'g' | 'b';
   // Curves (normalized control points 0..1)
+  curvesChannel?: 'rgb' | 'r' | 'g' | 'b';
   curvePoints?: Array<{ x: number; y: number }>;
+  curvePointsR?: Array<{ x: number; y: number }>;
+  curvePointsG?: Array<{ x: number; y: number }>;
+  curvePointsB?: Array<{ x: number; y: number }>;
   // Exposure
   exposure?: number; // -5..5
   offset?: number; // -0.5..0.5
-  expGamma?: number; // 0.1..4
+  expGamma?: number; // 0.01..9.99
+  // Vibrance
+  vibrance?: number; // -100..100
+  vibranceSaturation?: number; // -100..100
   // Hue / Saturation
   hue?: number; // -180..180
   saturation?: number; // -100..100
   lightness?: number; // -100..100
   hueRange?: 'master' | 'reds' | 'yellows' | 'greens' | 'cyans' | 'blues' | 'magentas';
+  colorize?: boolean;
   // Color Balance (-100..100)
   cbShadows?: [number, number, number]; // [CR, MG, YB]
   cbMidtones?: [number, number, number];
   cbHighlights?: [number, number, number];
+  preserveLuminosity?: boolean;
   // Black & White channel weights
   bwReds?: number;
   bwYellows?: number;
@@ -152,6 +165,7 @@ export interface AdjustmentLayerConfig {
   bwBlues?: number;
   bwMagentas?: number;
   // Photo Filter
+  filterPreset?: 'warming85' | 'cooling80' | 'sepia' | 'custom';
   filterColor?: string;
   filterDensity?: number; // 0..100
 }
@@ -222,14 +236,41 @@ export type ToolMode =
   | 'move'
   | 'marquee_rect'
   | 'marquee_ellipse'
+  | 'object_select'
+  | 'quick_select'
+  | 'magic_wand'
   | 'lasso'
   | 'lasso_poly'
   | 'patch'
+  | 'spot_heal'
   | 'brush'
   | 'eraser'
   | 'transform'
   | 'text'
+  | 'shape'
   | 'zoom';
+
+export type ShapeKind =
+  | 'rect'
+  | 'rounded_rect'
+  | 'ellipse'
+  | 'triangle'
+  | 'polygon'
+  | 'line'
+  | 'heart'
+  | 'badge';
+
+export interface ShapeToolOptions {
+  kind: ShapeKind;
+  fillColor: string;
+  fillEnabled: boolean;
+  strokeColor: string;
+  strokeWidth: number;
+  strokeDash: 'solid' | 'dashed' | 'dotted';
+  cornerRadius: number;
+  polygonSides: number;
+  starIndent: number;
+}
 
 export interface SelectionPoint {
   x: number;
@@ -483,6 +524,8 @@ export interface AlbumLayer {
   smartObjectData?: AlbumSheet; // Editable embedded Smart Object document (Photoshop .psb)
   isShapeLayer?: boolean; // True for PSD vector/shape layers & editable boxes
   shapeFillColor?: string;
+  shapeKind?: ShapeKind;
+  shapeOptions?: ShapeToolOptions;
   maskShape: MaskShape;
   maskUrl?: string;
   originalShapeSrc?: string; // Untouched original PSD clip_box artwork/mask pixels!
@@ -502,6 +545,8 @@ export interface AlbumLayer {
   layerMaskSrc?: string; // 8-bit grayscale alpha PNG mask (e.g., from @imgly/background-removal)
   layerMaskOffsetX?: number; // independent offset when unlinked
   layerMaskOffsetY?: number;
+  layerMaskScaleX?: number;
+  layerMaskScaleY?: number;
   maskModified?: boolean; // True only when user explicitly added or painted a layer mask
   layerMaskInverted?: boolean; // true = Alt+Mask (black hide-all mask; paint white to reveal!)
   maskBrushStrokes?: BrushStrokePath[]; // black strokes hide, white strokes reveal
@@ -542,6 +587,8 @@ export interface AlbumLayer {
   textContent?: string;
   fontFamily?: string;
   fontSize?: number;
+  textScaleX?: number; // Free Transform Shift+Drag non-proportional horizontal scale
+  textScaleY?: number; // Free Transform Shift+Drag non-proportional vertical scale
   fontWeight?: number;
   fontStyle?: 'normal' | 'italic';
   textTransform?: 'none' | 'uppercase';

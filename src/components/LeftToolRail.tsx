@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Bandage,
@@ -7,23 +7,33 @@ import {
   CircleDashed,
   Eraser,
   Grid,
+  Heart,
+  Hexagon,
   Lasso,
+  Minus,
   MousePointer2,
   Pentagon,
   Ruler,
   ScanSearch,
+  Sparkles,
   Square,
+  Triangle,
   Type,
+  Wand2,
+  Circle,
+  ZoomIn,
 } from 'lucide-react';
-import { ToolMode } from '../types/album';
+import { ShapeKind, ToolMode } from '../types/album';
 
 interface LeftToolRailProps {
   tool: ToolMode;
+  shapeKind?: ShapeKind;
   showGuides: boolean;
   showRulers: boolean;
   foregroundColor: string;
   backgroundColor: string;
   onSelectTool: (tool: ToolMode) => void;
+  onSelectShapeKind?: (kind: ShapeKind) => void;
   onChangeForegroundColor: (color: string) => void;
   onChangeBackgroundColor: (color: string) => void;
   onSwapColors: () => void;
@@ -34,13 +44,25 @@ interface LeftToolRailProps {
   onAddDecorBox: () => void;
 }
 
+const FlyoutCorner = () => (
+  <span
+    className="pointer-events-none absolute right-[2px] bottom-[2px] w-0 h-0"
+    style={{
+      borderLeft: '3px solid transparent',
+      borderBottom: '3px solid rgba(255,255,255,0.55)',
+    }}
+  />
+);
+
 export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   tool,
+  shapeKind = 'rounded_rect',
   showGuides,
   showRulers,
   foregroundColor,
   backgroundColor,
   onSelectTool,
+  onSelectShapeKind,
   onChangeForegroundColor,
   onChangeBackgroundColor,
   onSwapColors,
@@ -52,105 +74,309 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
 }) => {
   const fgInputRef = useRef<HTMLInputElement>(null);
   const bgInputRef = useRef<HTMLInputElement>(null);
+  const [openFlyout, setOpenFlyout] = useState<'m' | 'l' | 'w' | 'j' | 'u' | null>(null);
+  const isWTool =
+    tool === 'object_select' || tool === 'quick_select' || tool === 'magic_wand';
 
   const btn = (active: boolean) =>
-    `w-8 h-8 flex items-center justify-center rounded transition-colors ${
+    `relative w-[26px] h-[26px] flex items-center justify-center rounded-[3px] transition-colors ${
       active
-        ? 'bg-[#E5A93C] text-[#0D0D0F] shadow'
-        : 'text-zinc-400 hover:text-white hover:bg-white/10'
+        ? 'bg-[#4B4B4B] text-white ring-1 ring-white/20'
+        : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#3C3C3C]'
     }`;
 
+  const renderShapeIcon = () => {
+    switch (shapeKind) {
+      case 'ellipse':
+        return <Circle className="w-[14px] h-[14px]" />;
+      case 'triangle':
+        return <Triangle className="w-[14px] h-[14px]" />;
+      case 'polygon':
+        return <Hexagon className="w-[14px] h-[14px]" />;
+      case 'line':
+        return <Minus className="w-[14px] h-[14px] -rotate-45" />;
+      case 'heart':
+        return <Heart className="w-[14px] h-[14px]" />;
+      default:
+        return <Square className="w-[14px] h-[14px]" />;
+    }
+  };
+
+  const flyoutBox = (
+    items: Array<{ label: string; key: string; active: boolean; onClick: () => void }>
+  ) => (
+    <>
+      <div className="fixed inset-0 z-40" onClick={() => setOpenFlyout(null)} />
+      <div className="absolute left-full top-0 ml-1 z-50 w-44 py-1 bg-[#252526] border border-white/15 rounded shadow-2xl">
+        {items.map((it) => (
+          <button
+            key={it.label}
+            type="button"
+            onClick={() => {
+              it.onClick();
+              setOpenFlyout(null);
+            }}
+            className={`w-full px-2.5 py-1.5 text-left text-[11px] flex items-center justify-between transition-colors ${
+              it.active
+                ? 'bg-[#4B4B4B] text-white font-medium'
+                : 'text-zinc-200 hover:bg-[#3C3C3C]'
+            }`}
+          >
+            <span>{it.label}</span>
+            <span className="text-[9px] font-mono-tabular opacity-65">{it.key}</span>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+
   return (
-    <aside className="w-10 shrink-0 bg-[#18181B] border-r border-white/10 flex flex-col items-center py-2 gap-1 select-none z-20">
+    <aside className="w-[36px] shrink-0 bg-[#252526] border-r border-white/10 flex flex-col items-center py-1.5 gap-[3px] select-none z-20">
       <button
         onClick={() => onSelectTool('move')}
-        title="Move Tool (V) · Hold Spacebar to pan · Hold Alt to Eyedrop"
+        title="Move Tool (V)"
         className={btn(tool === 'move')}
       >
-        <MousePointer2 className="w-4 h-4" />
+        <MousePointer2 className="w-[14px] h-[14px]" />
       </button>
 
-      <button
-        onClick={() => onSelectTool(tool === 'marquee_rect' ? 'marquee_ellipse' : 'marquee_rect')}
-        title="Marquee Selection Tool — Click to toggle Rectangular / Elliptical (M / Shift+M)"
-        className={btn(tool === 'marquee_rect' || tool === 'marquee_ellipse')}
-      >
-        {tool === 'marquee_ellipse' ? (
-          <CircleDashed className="w-4 h-4" />
-        ) : (
-          <BoxSelect className="w-4 h-4" />
-        )}
-      </button>
+      {/* Marquee (M) */}
+      <div className="relative">
+        <button
+          onClick={() => onSelectTool(tool === 'marquee_rect' ? 'marquee_ellipse' : 'marquee_rect')}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setOpenFlyout(openFlyout === 'm' ? null : 'm');
+          }}
+          title="Marquee Tool (M)"
+          className={btn(tool === 'marquee_rect' || tool === 'marquee_ellipse')}
+        >
+          {tool === 'marquee_ellipse' ? (
+            <CircleDashed className="w-[14px] h-[14px]" />
+          ) : (
+            <BoxSelect className="w-[14px] h-[14px]" />
+          )}
+          <FlyoutCorner />
+        </button>
+        {openFlyout === 'm' &&
+          flyoutBox([
+            {
+              label: 'Rectangular Marquee',
+              key: 'M',
+              active: tool === 'marquee_rect',
+              onClick: () => onSelectTool('marquee_rect'),
+            },
+            {
+              label: 'Elliptical Marquee',
+              key: 'M',
+              active: tool === 'marquee_ellipse',
+              onClick: () => onSelectTool('marquee_ellipse'),
+            },
+          ])}
+      </div>
 
-      <button
-        onClick={() => onSelectTool(tool === 'lasso' ? 'lasso_poly' : 'lasso')}
-        title="Lasso Selection Tool — Click to toggle Freehand / Polygonal (L / Shift+L) · Shift Add · Alt Subtract · Ctrl+D Deselect"
-        className={btn(tool === 'lasso' || tool === 'lasso_poly')}
-      >
-        {tool === 'lasso_poly' ? (
-          <Pentagon className="w-4 h-4" />
-        ) : (
-          <Lasso className="w-4 h-4" />
-        )}
-      </button>
+      {/* Lasso (L) */}
+      <div className="relative">
+        <button
+          onClick={() => onSelectTool(tool === 'lasso' ? 'lasso_poly' : 'lasso')}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setOpenFlyout(openFlyout === 'l' ? null : 'l');
+          }}
+          title="Lasso Tool (L)"
+          className={btn(tool === 'lasso' || tool === 'lasso_poly')}
+        >
+          {tool === 'lasso_poly' ? (
+            <Pentagon className="w-[14px] h-[14px]" />
+          ) : (
+            <Lasso className="w-[14px] h-[14px]" />
+          )}
+          <FlyoutCorner />
+        </button>
+        {openFlyout === 'l' &&
+          flyoutBox([
+            {
+              label: 'Lasso Tool',
+              key: 'L',
+              active: tool === 'lasso',
+              onClick: () => onSelectTool('lasso'),
+            },
+            {
+              label: 'Polygonal Lasso',
+              key: 'L',
+              active: tool === 'lasso_poly',
+              onClick: () => onSelectTool('lasso_poly'),
+            },
+          ])}
+      </div>
 
-      <button
-        onClick={() => onSelectTool('patch')}
-        title="Patch Tool (J) — Select blemish & drag onto clean texture for luminance-matched healing"
-        className={btn(tool === 'patch')}
-      >
-        <Bandage className="w-4 h-4" />
-      </button>
+      {/* W Selection Suite */}
+      <div className="relative">
+        <button
+          onClick={() => {
+            if (tool === 'object_select') onSelectTool('quick_select');
+            else if (tool === 'quick_select') onSelectTool('magic_wand');
+            else onSelectTool('object_select');
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setOpenFlyout(openFlyout === 'w' ? null : 'w');
+          }}
+          title="Object / Quick / Magic Wand (W)"
+          className={btn(isWTool)}
+        >
+          {tool === 'magic_wand' ? (
+            <Wand2 className="w-[14px] h-[14px]" />
+          ) : tool === 'quick_select' ? (
+            <Sparkles className="w-[14px] h-[14px]" />
+          ) : (
+            <ScanSearch className="w-[14px] h-[14px]" />
+          )}
+          <FlyoutCorner />
+        </button>
+        {openFlyout === 'w' &&
+          flyoutBox([
+            {
+              label: 'Object Selection Tool',
+              key: 'W',
+              active: tool === 'object_select',
+              onClick: () => onSelectTool('object_select'),
+            },
+            {
+              label: 'Quick Selection Tool',
+              key: 'W',
+              active: tool === 'quick_select',
+              onClick: () => onSelectTool('quick_select'),
+            },
+            {
+              label: 'Magic Wand Tool',
+              key: 'W',
+              active: tool === 'magic_wand',
+              onClick: () => onSelectTool('magic_wand'),
+            },
+          ])}
+      </div>
+
+      {/* Healing Suite (J) */}
+      <div className="relative">
+        <button
+          onClick={() => onSelectTool(tool === 'patch' ? 'spot_heal' : 'patch')}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setOpenFlyout(openFlyout === 'j' ? null : 'j');
+          }}
+          title={
+            tool === 'spot_heal' ? 'Spot Healing Brush (J)' : 'Patch Tool (J)'
+          }
+          className={btn(tool === 'patch' || tool === 'spot_heal')}
+        >
+          <Bandage className="w-[14px] h-[14px]" />
+          <FlyoutCorner />
+        </button>
+        {openFlyout === 'j' &&
+          flyoutBox([
+            {
+              label: 'Spot Healing Brush',
+              key: 'J',
+              active: tool === 'spot_heal',
+              onClick: () => onSelectTool('spot_heal'),
+            },
+            {
+              label: 'Patch Tool',
+              key: 'J',
+              active: tool === 'patch',
+              onClick: () => onSelectTool('patch'),
+            },
+          ])}
+      </div>
 
       <button
         onClick={() => onSelectTool('brush')}
-        title="Brush Tool (B) · [ ] Size up to 800px · Alt+Click Eyedropper"
+        title="Brush Tool (B)"
         className={btn(tool === 'brush')}
       >
-        <Brush className="w-4 h-4" />
+        <Brush className="w-[14px] h-[14px]" />
       </button>
 
       <button
         onClick={() => onSelectTool('eraser')}
-        title="Eraser Tool (E) · [ ] Size up to 800px · Shift+F5 Hardness/Feather"
+        title="Eraser Tool (E)"
         className={btn(tool === 'eraser')}
       >
-        <Eraser className="w-4 h-4" />
+        <Eraser className="w-[14px] h-[14px]" />
       </button>
 
       <button
         onClick={() => onSelectTool('text')}
-        title="Text Tool (T)"
+        title="Type Tool (T)"
         className={btn(tool === 'text')}
       >
-        <Type className="w-4 h-4" />
+        <Type className="w-[14px] h-[14px]" />
       </button>
+
+      {/* Shape Tool Suite (U) */}
+      <div className="relative">
+        <button
+          onClick={() => onSelectTool('shape')}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setOpenFlyout(openFlyout === 'u' ? null : 'u');
+          }}
+          title="Shape Tool (U)"
+          className={btn(tool === 'shape')}
+        >
+          {renderShapeIcon()}
+          <FlyoutCorner />
+        </button>
+        {openFlyout === 'u' &&
+          flyoutBox(
+            (
+              [
+                ['rect', 'Rectangle Tool'],
+                ['rounded_rect', 'Rounded Rectangle'],
+                ['ellipse', 'Ellipse Tool'],
+                ['triangle', 'Triangle Tool'],
+                ['polygon', 'Polygon / Star'],
+                ['line', 'Line Tool'],
+                ['heart', 'Heart Shape'],
+                ['badge', 'Wedding Badge'],
+              ] as const
+            ).map(([k, lbl]) => ({
+              label: lbl,
+              key: 'U',
+              active: tool === 'shape' && shapeKind === k,
+              onClick: () => {
+                onSelectShapeKind?.(k);
+                onSelectTool('shape');
+              },
+            }))
+          )}
+      </div>
 
       <button
         onClick={onAddDecorBox}
-        title="Add Decor Box Layer (editable color, same rules as normal layers)"
-        className="w-8 h-8 flex flex-col items-center justify-center rounded text-zinc-300 hover:text-[#E5A93C] hover:bg-white/10 transition-colors"
+        title="Add Decor Box Layer"
+        className={btn(false)}
       >
-        <Square className="w-3.5 h-3.5 fill-current/25" />
-        <span className="text-[7px] font-semibold leading-none mt-0.5">Decor</span>
+        <Square className="w-[13px] h-[13px] fill-current/25" />
       </button>
 
       <button
         onClick={() => onSelectTool('zoom')}
-        title="Zoom Tool (Z) · Alt+Scroll zoom"
+        title="Zoom Tool (Z)"
         className={btn(tool === 'zoom')}
       >
-        <ScanSearch className="w-4 h-4" />
+        <ZoomIn className="w-[14px] h-[14px]" />
       </button>
 
-      <div className="w-6 h-px bg-white/10 my-1" />
+      <div className="w-5 h-px bg-white/10 my-0.5" />
 
       <button
         onClick={onToggleGuides}
         title="Toggle Guidelines (Ctrl+H)"
         className={btn(showGuides)}
       >
-        <Grid className="w-3.5 h-3.5" />
+        <Grid className="w-[13px] h-[13px]" />
       </button>
 
       <button
@@ -158,42 +384,38 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         title="Toggle Rulers (Ctrl+R)"
         className={btn(showRulers)}
       >
-        <Ruler className="w-3.5 h-3.5" />
+        <Ruler className="w-[13px] h-[13px]" />
       </button>
 
-      {/* Bottom Photoshop-style Foreground / Background Color Swatches + Swap (X) + Default (D) */}
+      {/* Bottom Foreground / Background Swatches */}
       <div className="mt-auto flex flex-col items-center gap-1.5 pb-1">
-        <div className="relative w-8 h-8 shrink-0">
-          {/* Background Swatch (bottom-right) */}
+        <div className="relative w-[28px] h-[28px] shrink-0">
           <button
             type="button"
             onClick={() => bgInputRef.current?.click()}
             title={`Background Color (${backgroundColor.toUpperCase()})`}
             style={{ backgroundColor }}
-            className="absolute right-0 bottom-0 w-5 h-5 rounded-[2px] border border-zinc-300/80 shadow-sm hover:ring-1 hover:ring-[#E5A93C]"
+            className="absolute right-0 bottom-0 w-[18px] h-[18px] rounded-[2px] border border-zinc-300/80 shadow-sm hover:ring-1 hover:ring-[#E5A93C]"
           />
-          {/* Foreground Swatch (top-left, overlapping) */}
           <button
             type="button"
             onClick={() => fgInputRef.current?.click()}
-            title={`Foreground / Brush Color (${foregroundColor.toUpperCase()}) · Hold Alt+Click on canvas to pick`}
+            title={`Foreground Color (${foregroundColor.toUpperCase()})`}
             style={{ backgroundColor: foregroundColor }}
-            className="absolute left-0 top-0 w-5 h-5 rounded-[2px] border border-white shadow ring-1 ring-black/60 hover:ring-[#E5A93C]"
+            className="absolute left-0 top-0 w-[18px] h-[18px] rounded-[2px] border border-white shadow ring-1 ring-black/60 hover:ring-[#E5A93C]"
           />
-          {/* Swap arrows (top-right) */}
           <button
             type="button"
             onClick={onSwapColors}
-            title="Switch Foreground & Background Colors (X)"
-            className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-sm bg-[#18181B] text-zinc-300 hover:text-[#E5A93C] flex items-center justify-center border border-white/15"
+            title="Swap Colors (X)"
+            className="absolute -top-1 -right-1 w-3 h-3 rounded-sm bg-[#252526] text-zinc-300 hover:text-white flex items-center justify-center border border-white/15"
           >
-            <ArrowLeftRight className="w-2.5 h-2.5 -rotate-45" />
+            <ArrowLeftRight className="w-2 h-2 -rotate-45" />
           </button>
-          {/* Default B/W tiny reset icon (bottom-left) */}
           <button
             type="button"
             onClick={onResetColors}
-            title="Default Foreground & Background Colors (D)"
+            title="Default B/W (D)"
             className="absolute -bottom-0.5 -left-0.5 w-3 h-3 flex items-center justify-center"
           >
             <span className="relative w-2.5 h-2.5 block">
@@ -220,7 +442,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         <button
           onClick={onOpenSheetSize}
           title="Sheet Size & DPI (Ctrl+Alt+I)"
-          className="w-8 h-6 flex items-center justify-center rounded text-[9px] font-mono-tabular font-semibold text-zinc-400 hover:text-[#E5A93C] hover:bg-white/10 transition-colors"
+          className="w-[28px] h-5 flex items-center justify-center rounded text-[8.5px] font-mono-tabular font-semibold text-zinc-400 hover:text-white hover:bg-[#3C3C3C] transition-colors"
         >
           DPI
         </button>

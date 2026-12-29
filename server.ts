@@ -477,6 +477,56 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     }
   );
 
+  app.post(
+    '/api/remove-bg',
+    express.raw({ type: ['image/png', 'image/jpeg', 'image/webp', 'application/octet-stream'], limit: '80mb' }),
+    async (req: Request, res: Response) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ ok: false, reason: 'empty_image' });
+        return;
+      }
+      const scriptPath = path.resolve(process.cwd(), 'scripts', 'remove_bg.py');
+      if (!fs.existsSync(scriptPath)) {
+        res.json({ ok: false, reason: 'script_missing' });
+        return;
+      }
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rapidalbum-bg-'));
+      const inPath = path.join(tmpDir, 'input.png');
+      const outPath = path.join(tmpDir, 'mask.png');
+      const rawModel = String(req.query.model || 'birefnet-general');
+      const safeModel = /^[a-z0-9_-]{3,40}$/i.test(rawModel) ? rawModel : 'birefnet-general';
+      try {
+        fs.writeFileSync(inPath, req.body);
+        const pyBin = os.platform() === 'win32' ? 'python' : 'python3';
+        const { stdout } = await execFileAsync(pyBin, [scriptPath, inPath, outPath, safeModel], {
+          timeout: 120000,
+          maxBuffer: 10 * 1024 * 1024,
+        });
+        if (!fs.existsSync(outPath)) {
+          res.json({ ok: false, reason: 'mask_not_created' });
+          return;
+        }
+        const maskBuf = fs.readFileSync(outPath);
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('X-Rembg-Engine', stdout.trim() || safeModel);
+        res.send(maskBuf);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        res.json({
+          ok: false,
+          reason: msg.includes('rembg_not_installed') ? 'rembg_not_installed' : 'rembg_unavailable',
+          detail: msg.slice(0, 300),
+        });
+      } finally {
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // ignore temp cleanup failure
+        }
+      }
+    }
+  );
+
   if (isProd) {
     // Installed .exe aur local dist dono ke liye sahi path
     const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();

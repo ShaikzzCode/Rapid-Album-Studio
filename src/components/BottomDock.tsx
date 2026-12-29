@@ -19,6 +19,7 @@ import {
 import { AssetCategory, PhotoItem, StudioAsset } from '../types/album';
 import { BuilderOptions, BuilderSide } from '../utils/layoutBuilder';
 import { PFixSettings } from '../utils/pfixEngine';
+import { SkinFixSettings } from '../utils/skinFixEngine';
 import { PFixInteractiveTool, PFixPanel } from './PFixPanel';
 
 interface BottomDockProps {
@@ -69,6 +70,7 @@ interface BottomDockProps {
   onPFixPaste: () => void;
   onPFixBatchProcess: () => void;
   onPFixLoadCubeLut: (file: File) => void;
+  onApplySkinFix?: (settings: SkinFixSettings) => void;
 }
 
 type PhotoFilter = 'all' | 'red' | 'yellow' | 'landscape' | 'unused';
@@ -137,6 +139,7 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   onPFixPaste,
   onPFixBatchProcess,
   onPFixLoadCubeLut,
+  onApplySkinFix,
 }) => {
   const [activeTab, setActiveTab] = useState<'images' | 'assets' | 'pfix' | 'builder'>('images');
   const [bgGenMode, setBgGenMode] = useState<'gradient' | 'split' | 'half'>('gradient');
@@ -256,10 +259,7 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   );
 
   return (
-    <section
-      className="shrink-0 flex flex-col bg-[#161619] border-t border-white/10 transition-[height] duration-75"
-      style={{ height: dockHeight }}
-    >
+    <section className="flex-1 min-h-0 flex flex-col bg-[#1E1E1E]">
       <input
         ref={fileInputRef}
         type="file"
@@ -803,6 +803,7 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
           onPaste={onPFixPaste}
           onBatchProcess={onPFixBatchProcess}
           onLoadCubeLut={onPFixLoadCubeLut}
+          onApplySkinFix={onApplySkinFix}
         />
       ) : (
         <div className="flex-1 min-h-0 px-4 py-3 flex flex-col justify-center gap-3 overflow-x-auto">
