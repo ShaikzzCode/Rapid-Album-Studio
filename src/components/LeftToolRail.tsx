@@ -106,8 +106,8 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
     items: Array<{ label: string; key: string; active: boolean; onClick: () => void }>
   ) => (
     <>
-      <div className="fixed inset-0 z-40" onClick={() => setOpenFlyout(null)} />
-      <div className="absolute left-full top-0 ml-1 z-50 w-44 py-1 bg-[#252526] border border-white/15 rounded shadow-2xl">
+      <div className="fixed inset-0 z-[560]" onClick={() => setOpenFlyout(null)} />
+      <div className="absolute left-full top-0 ml-1 z-[570] w-44 py-1 bg-[#252526] border border-white/15 rounded shadow-2xl">
         {items.map((it) => (
           <button
             key={it.label}
@@ -131,7 +131,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   );
 
   return (
-    <aside className="w-[36px] shrink-0 bg-[#252526] border-r border-white/10 flex flex-col items-center py-1.5 gap-[3px] select-none z-20">
+    <aside className="relative w-[36px] shrink-0 bg-[#252526] border-r border-white/10 flex flex-col items-center py-1.5 gap-[3px] select-none z-[550]">
       <button
         onClick={() => onSelectTool('move')}
         title="Move Tool (V)"

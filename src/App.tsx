@@ -75,6 +75,7 @@ import { TemplatePanel } from './components/TemplatePanel';
 import { LayersPanel } from './components/LayersPanel';
 import { BottomDock } from './components/BottomDock';
 import {
+  BUILTIN_THEMES,
   SettingsModal,
   applyThemeColors,
   resolveActiveThemeColors,
@@ -89,6 +90,7 @@ import { LayerStylesModal } from './components/LayerStylesModal';
 import { AdjustmentModal } from './components/AdjustmentModal';
 import { HistoryPanel } from './components/HistoryPanel';
 import { StudioTooltip } from './components/StudioTooltip';
+import { SplashScreen } from './components/SplashScreen';
 import { PFixInteractiveTool } from './components/PFixPanel';
 import { applySeamlessPatchBlendAsync, applySpotHealBlend } from './utils/patchBlender';
 import { runAutoRemoveBgMask } from './utils/bgRemoval';
@@ -486,6 +488,8 @@ export default function App() {
     document.documentElement.setAttribute('data-theme', studioSettings.theme);
     applyThemeColors(resolveActiveThemeColors(studioSettings));
   }, [studioSettings]);
+
+  const [showSplash, setShowSplash] = useState<boolean>(true);
 
   const [copiedStyle, setCopiedStyle] = useState<CopiedLayerStyle | null>(null);
   const autoLoadedDefaultsRef = useRef(false);
@@ -1553,6 +1557,17 @@ export default function App() {
     },
     [pushToast]
   );
+
+  const activeThemeColors = useMemo(
+    () => resolveActiveThemeColors(studioSettings),
+    [studioSettings]
+  );
+
+  const activeThemeLabel = useMemo(() => {
+    if (studioSettings.useCustomColors) return 'Custom Theme';
+    const all = [...BUILTIN_THEMES, ...(studioSettings.customThemes || [])];
+    return all.find((t) => t.id === studioSettings.theme)?.label || BUILTIN_THEMES[0].label;
+  }, [studioSettings]);
 
   const handleNewEmptyLayer = useCallback(() => {
     const layer: AlbumLayer = {
@@ -7545,7 +7560,7 @@ export default function App() {
 
               {/* Clean Empty Photoshop 2025 Start Workspace when 0 sheets are open */}
               {docs.length === 0 && (
-                <div className="absolute inset-0 z-30 bg-[#181818] flex flex-col items-center justify-center p-6 select-none">
+                <div className="absolute inset-0 z-20 bg-[#181818] flex flex-col items-center justify-center p-6 select-none">
                   <div className="max-w-md w-full rounded-lg border border-white/10 bg-[#252526] p-7 text-center shadow-2xl space-y-5">
                     <div className="space-y-1.5">
                       <h2 className="text-base font-semibold text-white tracking-tight">
@@ -8315,6 +8330,14 @@ export default function App() {
         settings={studioSettings}
         onSave={handleSaveStudioSettings}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* 10-Second Theme-Adaptive Startup Splash Screen */}
+      <SplashScreen
+        open={showSplash}
+        themeColors={activeThemeColors}
+        themeLabel={activeThemeLabel}
+        onComplete={() => setShowSplash(false)}
       />
 
       {/* Ctrl+Alt+I Sheet Size & DPI / Ctrl+N New Empty PSD Dialog */}

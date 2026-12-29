@@ -196,16 +196,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   );
 
   return (
-    <header className="shrink-0 bg-[#18181B] border-b border-white/10 select-none z-30">
+    <header className="relative shrink-0 bg-[#18181B] border-b border-white/10 select-none z-[600]">
       {/* Row 1: Classic Photoshop Menu Bar */}
-      <div className="h-8 flex items-center justify-between px-3 border-b border-white/8 bg-[#141417]">
+      <div className="relative z-20 h-8 flex items-center justify-between px-3 border-b border-white/8 bg-[#141417]">
         <div className="flex items-center gap-1 relative">
           <span className="text-[12px] font-semibold text-white tracking-tight mr-3 whitespace-nowrap">
             RapidAlbum Studio
           </span>
 
           {openMenu && (
-            <div className="fixed inset-0 z-40" onClick={() => setOpenMenu(null)} />
+            <div className="fixed inset-0 z-[610]" onClick={() => setOpenMenu(null)} />
           )}
 
           {/* File Menu */}
@@ -220,7 +220,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               File
             </button>
             {openMenu === 'file' && (
-              <div className="absolute left-0 top-full mt-0.5 z-50 w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
                 {menuItem('New Empty PSD…', 'Ctrl+N', onCreateNewPsd)}
                 <div className="my-1 border-t border-white/10" />
                 {menuItem('Open Photos Folder…', '', onOpenPhotosFolder)}
@@ -244,7 +244,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               Edit
             </button>
             {openMenu === 'edit' && (
-              <div className="absolute left-0 top-full mt-0.5 z-50 w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
                 {menuItem('Undo', 'Ctrl+Z', onUndo)}
                 {menuItem('Redo', 'Ctrl+Y', onRedo)}
                 <div className="my-1 border-t border-white/10" />
@@ -267,7 +267,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               Image
             </button>
             {openMenu === 'image' && (
-              <div className="absolute left-0 top-full mt-0.5 z-50 w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
                 {menuItem('Sheet Size & DPI…', 'Ctrl+Alt+I', onOpenSheetSize)}
                 {onOpenHueSat && menuItem('Hue/Saturation…', 'Ctrl+U', onOpenHueSat)}
                 <div className="my-1 border-t border-white/10" />
@@ -289,7 +289,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               View
             </button>
             {openMenu === 'view' && (
-              <div className="absolute left-0 top-full mt-0.5 z-50 w-64 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-64 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
                 {menuItem(showGuides ? '✓ Show Guides' : 'Show Guides', 'Ctrl+;', onToggleGuides)}
                 {onToggleGuidesLocked &&
                   menuItem(
@@ -333,7 +333,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               Captions
             </button>
             {openMenu === 'captions' && (
-              <div className="absolute left-0 top-full mt-0.5 z-50 w-[430px] max-w-[90vw] bg-[#1e1e23] border border-white/15 rounded shadow-2xl flex overflow-hidden">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-[430px] max-w-[90vw] bg-[#1e1e23] border border-white/15 rounded shadow-2xl flex overflow-hidden">
                 <div className="w-32 shrink-0 border-r border-white/10 bg-[#16161a] py-1">
                   {CAPTION_CATEGORIES.map((cat) => (
                     <button
@@ -418,7 +418,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       </div>
 
       {/* Row 2: Contextual Photoshop Tool Options Bar */}
-      <div className="min-h-10 py-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 overflow-visible bg-[#1b1b1f]">
+      <div className="relative z-10 min-h-10 py-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 px-3 overflow-visible bg-[#1b1b1f]">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {(tool === 'brush' || tool === 'eraser') && (
             <>
