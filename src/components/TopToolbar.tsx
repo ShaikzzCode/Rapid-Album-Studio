@@ -6,8 +6,6 @@ import {
   AlignRight,
   AlignVerticalJustifyCenter,
   Check,
-  Download,
-  FileDown,
   FlipHorizontal,
   FlipVertical,
   Italic,
@@ -18,6 +16,7 @@ import {
   Settings,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Undo2,
   X,
 } from 'lucide-react';
@@ -65,6 +64,7 @@ interface TopToolbarProps {
   onOpenSettings: () => void;
   onOpenSheetSize: () => void;
   onOpenHueSat?: () => void;
+  onOpenSearchRecords?: () => void;
   onToggleGuides: () => void;
   onToggleGuidesLocked?: () => void;
   onToggleSnap?: () => void;
@@ -80,6 +80,11 @@ interface TopToolbarProps {
   onZoomStep: (delta: number) => void;
   onShuffleRefit: () => void;
   onAddText: () => void;
+  onSavePsd?: () => void;
+  onSaveAsPsd?: () => void;
+  onOpenAutoAlbum?: () => void;
+  onRequestExitApp?: () => void;
+  hasActiveDoc?: boolean;
   onExportPsd: () => void;
   onExportJpg: () => void;
   autoSelect?: boolean;
@@ -142,6 +147,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenSettings,
   onOpenSheetSize,
   onOpenHueSat,
+  onOpenSearchRecords,
   onToggleGuides,
   onToggleGuidesLocked,
   onToggleSnap,
@@ -157,6 +163,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onZoomStep,
   onShuffleRefit,
   onAddText,
+  onSavePsd,
+  onSaveAsPsd,
+  onOpenAutoAlbum,
+  onRequestExitApp,
+  hasActiveDoc = true,
   onExportPsd,
   onExportJpg,
   autoSelect = true,
@@ -182,13 +193,20 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [activeCaptionCat, setActiveCaptionCat] = useState<string>(CAPTION_CATEGORIES[0].id);
 
-  const menuItem = (label: string, shortcut: string | undefined, onClick: () => void) => (
+  const menuItem = (
+    label: string,
+    shortcut: string | undefined,
+    onClick: () => void,
+    disabled = false
+  ) => (
     <button
+      disabled={disabled}
       onClick={() => {
+        if (disabled) return;
         onClick();
         setOpenMenu(null);
       }}
-      className="w-full flex items-center justify-between gap-6 px-3 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] transition-colors whitespace-nowrap"
+      className="w-full flex items-center justify-between gap-6 px-3 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap"
     >
       <span>{label}</span>
       {shortcut && <span className="font-mono-tabular text-[10px] opacity-70">{shortcut}</span>}
@@ -220,14 +238,45 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               File
             </button>
             {openMenu === 'file' && (
-              <div className="absolute left-0 top-full mt-0.5 z-[620] w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
-                {menuItem('New Empty PSD…', 'Ctrl+N', onCreateNewPsd)}
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-60 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
+                {menuItem('New Sheet…', 'Ctrl+N', onCreateNewPsd)}
                 <div className="my-1 border-t border-white/10" />
                 {menuItem('Open Photos Folder…', '', onOpenPhotosFolder)}
                 {menuItem('Load PSD Templates Folder…', '', onOpenPsdFolder)}
                 <div className="my-1 border-t border-white/10" />
-                {menuItem('Export Layered .PSD', '', onExportPsd)}
-                {menuItem('Export High-Res .JPG', '', onExportJpg)}
+                {onSavePsd &&
+                  menuItem(
+                    isExporting === 'psd' ? 'Saving…' : 'Save',
+                    'Ctrl+S',
+                    onSavePsd,
+                    !hasActiveDoc || isExporting !== null
+                  )}
+                {onSaveAsPsd &&
+                  menuItem(
+                    'Save As…',
+                    'Ctrl+Shift+S',
+                    onSaveAsPsd,
+                    !hasActiveDoc || isExporting !== null
+                  )}
+                <div className="my-1 border-t border-white/10" />
+                {menuItem(
+                  isExporting === 'psd' ? 'Exporting PSD…' : 'Export Layered .PSD',
+                  '',
+                  onExportPsd,
+                  !hasActiveDoc || isExporting !== null
+                )}
+                {menuItem(
+                  isExporting === 'jpg' ? 'Exporting…' : 'Export JPG',
+                  '',
+                  onExportJpg,
+                  !hasActiveDoc || isExporting !== null
+                )}
+                {onRequestExitApp && (
+                  <>
+                    <div className="my-1 border-t border-white/10" />
+                    {menuItem('Exit', 'Alt+F4', onRequestExitApp)}
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -270,6 +319,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <div className="absolute left-0 top-full mt-0.5 z-[620] w-56 py-1 bg-[#1e1e23] border border-white/15 rounded shadow-2xl">
                 {menuItem('Sheet Size & DPI…', 'Ctrl+Alt+I', onOpenSheetSize)}
                 {onOpenHueSat && menuItem('Hue/Saturation…', 'Ctrl+U', onOpenHueSat)}
+                {onOpenSearchRecords && menuItem('Search Records…', '', onOpenSearchRecords)}
                 <div className="my-1 border-t border-white/10" />
                 {menuItem('Add Decor Box Layer', '', onAddDecorBox)}
                 {menuItem('Add Text Layer', 'T', onAddText)}
@@ -405,6 +455,17 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </button>
 
           <div className="w-px h-4 bg-white/10 mx-0.5" />
+
+          {onOpenAutoAlbum && (
+            <button
+              onClick={onOpenAutoAlbum}
+              title="Open Auto Album Sheets Setup & Planner"
+              className="flex items-center gap-1.5 px-2.5 py-0.5 text-[11px] font-semibold rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] transition-colors whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Auto Album</span>
+            </button>
+          )}
 
           <button
             onClick={onOpenSettings}
@@ -1242,26 +1303,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               <Plus className="w-3 h-3" />
             </button>
           </div>
-
-          <button
-            onClick={onExportPsd}
-            disabled={isExporting !== null}
-            title="Export editable layered Adobe Photoshop .PSD file"
-            className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] rounded whitespace-nowrap disabled:opacity-50"
-          >
-            <FileDown className="w-3.5 h-3.5" />
-            {isExporting === 'psd' ? 'Exporting PSD…' : 'Export Layered .PSD'}
-          </button>
-
-          <button
-            onClick={onExportJpg}
-            disabled={isExporting !== null}
-            title="Export flattened high-resolution .JPG sheet for print"
-            className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium bg-white/8 hover:bg-white/14 text-zinc-100 border border-white/12 rounded whitespace-nowrap disabled:opacity-50"
-          >
-            <Download className="w-3.5 h-3.5" />
-            {isExporting === 'jpg' ? 'Exporting…' : 'Export JPG'}
-          </button>
         </div>
       </div>
     </header>

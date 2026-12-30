@@ -18,6 +18,11 @@
     --t-text-muted: #a1a1aa;
     --t-accent: #e5a93c;
     --t-dot: rgba(255, 255, 255, 0.055);
+    --app-font-size: 13px;
+  }
+
+  html {
+    font-size: var(--app-font-size, 13px);
   }
 
   html,

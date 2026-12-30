@@ -68,6 +68,9 @@ export interface OpenDocTab {
   title: string;
   isEmpty?: boolean;
   isSmartObject?: boolean;
+  filePath?: string;
+  savedAt?: number;
+  isDirty?: boolean;
 }
 
 interface CanvasEditorProps {
@@ -105,6 +108,8 @@ interface CanvasEditorProps {
   onDropExternalImage: (src: string, name: string, x: number, y: number) => void;
   onDropAssetOnCanvas: (asset: StudioAsset, x: number, y: number, targetLayerId?: string | null) => void;
   onDropExternalPsd: (files: File[]) => void;
+  onDropPsdOnActiveCanvas?: (files: File[]) => void;
+  onDropFilesOnTabBar?: (files: File[]) => void;
   onOpenPsdFolder: () => void;
   onOpenPhotosFolder: () => void;
   onZoomStep: (delta: number) => void;
@@ -869,6 +874,8 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   onDropExternalImage,
   onDropAssetOnCanvas,
   onDropExternalPsd,
+  onDropPsdOnActiveCanvas,
+  onDropFilesOnTabBar,
   onOpenPsdFolder,
   onOpenPhotosFolder,
   onZoomStep,
@@ -3747,12 +3754,27 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     const pt = toLogical(e.clientX, e.clientY);
 
     const droppedFiles = Array.from(e.dataTransfer.files || []);
-    const psdFiles = droppedFiles.filter((f) => /\.psd$/i.test(f.name));
-    if (psdFiles.length > 0) {
-      onDropExternalPsd(psdFiles);
+    const mediaFiles = droppedFiles.filter(
+      (f) => /\.(psd|jpe?g|png|webp|avif)$/i.test(f.name) || f.type.startsWith('image/')
+    );
+    // Only open as new tab(s) when dropped onto an EMPTY workspace (zero open docs).
+    // When any sheet/PSD tab is active, images place into it and PSDs prompt to place as layers!
+    if (mediaFiles.length > 0 && openDocs.length === 0 && onDropFilesOnTabBar) {
+      onDropFilesOnTabBar(mediaFiles);
       return;
     }
-    const imgFiles = droppedFiles.filter((f) => f.type.startsWith('image/'));
+    const psdFiles = droppedFiles.filter((f) => /\.psd$/i.test(f.name));
+    if (psdFiles.length > 0) {
+      if (openDocs.length > 0 && onDropPsdOnActiveCanvas) {
+        onDropPsdOnActiveCanvas(psdFiles);
+      } else {
+        onDropExternalPsd(psdFiles);
+      }
+      return;
+    }
+    const imgFiles = droppedFiles.filter(
+      (f) => f.type.startsWith('image/') || /\.(jpe?g|png|webp|avif)$/i.test(f.name)
+    );
     if (imgFiles.length > 0) {
       for (const f of imgFiles) {
         const url = URL.createObjectURL(f);
@@ -3843,15 +3865,43 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
 
   return (
     <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#111113]">
-      {/* Multi-PSD & Smart Object Open Document Tab Bar */}
-      <div className="h-7 shrink-0 flex items-center gap-0.5 bg-[#141417] border-b border-white/10 px-1.5 select-none overflow-x-auto no-scrollbar">
+      {/* Multi-PSD & Smart Object Open Document Tab Bar (Drop images/PSD here to open at native res!) */}
+      <div
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            e.currentTarget.setAttribute('data-tab-drop', '1');
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            e.currentTarget.removeAttribute('data-tab-drop');
+          }
+        }}
+        onDrop={(e) => {
+          e.currentTarget.removeAttribute('data-tab-drop');
+          const files = Array.from(e.dataTransfer?.files || []);
+          if (files.length === 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (onDropFilesOnTabBar) {
+            onDropFilesOnTabBar(files);
+          } else {
+            onDropExternalPsd(files.filter((f) => /\.psd$/i.test(f.name)));
+          }
+        }}
+        className="h-7 shrink-0 flex items-center gap-0.5 bg-[#141417] border-b border-white/10 data-[tab-drop=1]:border-[#E5A93C] data-[tab-drop=1]:bg-[#E5A93C]/12 px-1.5 select-none overflow-x-auto no-scrollbar transition-colors"
+        title="Drop JPG, PNG, WebP, or PSD files here to open in a new tab at original resolution"
+      >
         {openDocs.map((doc) => {
           const isActive = doc.id === activeDocId;
           return (
             <button
               key={doc.id}
               onClick={() => onSwitchDoc(doc.id)}
-              className={`group flex items-center gap-1.5 h-full px-2.5 text-[11px] rounded-t-[3px] max-w-[260px] shrink-0 border-x transition-colors ${
+              title={doc.filePath ? `${doc.title}\n${doc.filePath}` : doc.title}
+              className={`group flex items-center gap-1.5 h-full px-2.5 text-[11px] rounded-t-[3px] max-w-[290px] shrink-0 border-x transition-colors ${
                 isActive
                   ? 'bg-[#1f1f24] border-t-2 border-t-[#E5A93C] border-x-white/10 text-zinc-100'
                   : 'bg-[#18181c] border-t-2 border-t-transparent border-x-white/5 text-zinc-400 hover:text-zinc-200 hover:bg-[#1c1c22]'
@@ -3871,7 +3921,22 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                   SO
                 </span>
               )}
-              <span className="truncate font-medium">{doc.title}</span>
+              <span className="truncate font-medium">
+                {doc.title}
+                {doc.isDirty && (
+                  <span
+                    className="ml-1 text-[#E5A93C] font-bold"
+                    title="Unsaved changes"
+                  >
+                    *
+                  </span>
+                )}
+              </span>
+              {doc.savedAt && !doc.isDirty && (
+                <span className="text-[9px] font-mono-tabular px-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                  Saved
+                </span>
+              )}
               {isActive && (
                 <span
                   ref={tabZoomBadgeRef}
@@ -3897,7 +3962,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         })}
         {openDocs.length === 0 && (
           <span className="text-[10px] font-mono-tabular text-zinc-500 px-2">
-            No PSD open · Open a template or create new (Ctrl+N)
+            No sheet open · Drop .PSD / image here or on workspace, or press Ctrl+N
           </span>
         )}
         {isSmartObjectDoc && onSaveSmartObject && (
@@ -4000,7 +4065,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         {/* Locked GPU Viewport — ZERO scrollbars, ZERO layout thrash, ZERO UI shake! */}
         <div
           ref={viewportRef}
-          className={`relative flex-1 min-w-0 min-h-0 overflow-hidden canvas-workspace-bg select-none ${viewportCursor}`}
+          className={`relative flex-1 min-w-0 min-h-0 overflow-hidden canvas-workspace-bg select-none ${viewportCursor} ${
+            openDocs.length === 0 && isDragOverSheet ? 'ring-2 ring-inset ring-[#E5A93C]/70' : ''
+          }`}
           style={{ contain: 'strict' }}
           onPointerEnter={(e) => {
             if (brushCursorRef.current && isPaintTool && !isSpaceHeld && !isAltHeld) {
@@ -4079,7 +4146,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
           {/* Sharp Native-Resolution Pan/Zoom Stage (no permanent willChange avoids blurry GPU tile stretch on zoom!) */}
           <div
             ref={stageRef}
-            className="absolute left-0 top-0 origin-top-left"
+            className={`absolute left-0 top-0 origin-top-left ${openDocs.length === 0 ? 'hidden' : ''}`}
             style={{
               width: workWidth,
               height: workHeight,
@@ -4337,10 +4404,18 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                               const droppedFiles = Array.from(e.dataTransfer.files || []);
                               const psdFiles = droppedFiles.filter((f) => /\.psd$/i.test(f.name));
                               if (psdFiles.length > 0) {
-                                onDropExternalPsd(psdFiles);
+                                if (openDocs.length > 0 && onDropPsdOnActiveCanvas) {
+                                  onDropPsdOnActiveCanvas(psdFiles);
+                                } else {
+                                  onDropExternalPsd(psdFiles);
+                                }
                                 return;
                               }
-                              const imgFile = droppedFiles.find((f) => f.type.startsWith('image/'));
+                              const imgFile = droppedFiles.find(
+                                (f) =>
+                                  f.type.startsWith('image/') ||
+                                  /\.(jpe?g|png|webp|avif)$/i.test(f.name)
+                              );
                               if (imgFile) {
                                 const url = URL.createObjectURL(imgFile);
                                 if (onDropExternalImageOnSlot) {
@@ -4902,36 +4977,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                 />
               </svg>
 
-              {/* Clean Empty Workspace Guide */}
-              {!hasPsdContent && !isSmartObjectDoc && (
-                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-zinc-700">
-                  <div className="pointer-events-auto flex flex-col items-center gap-3 px-8 py-6 bg-white/85 backdrop-blur-sm rounded-lg border border-black/10 shadow-xl">
-                    <p className="text-xl font-semibold text-zinc-900">
-                      Ready to Design ({widthInches}×{heightInches} in @ {sheet.spec.dpi} DPI)
-                    </p>
-                    <p className="text-sm text-zinc-600 text-center max-w-md">
-                      Load your local Photos folder and PSD Templates folder, or drag & drop any{' '}
-                      <code className="font-mono-tabular font-semibold">.psd</code> or image from any browser directly onto this canvas.
-                    </p>
-                    <div className="flex items-center gap-3 mt-1">
-                      <button
-                        onClick={onOpenPhotosFolder}
-                        className="flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-[#18181b] text-white rounded hover:bg-zinc-800 transition-colors"
-                      >
-                        <FolderOpen className="w-4 h-4 text-[#E5A93C]" />
-                        Open Photos Folder
-                      </button>
-                      <button
-                        onClick={onOpenPsdFolder}
-                        className="flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-[#E5A93C] text-[#0D0D0F] rounded hover:bg-[#f0b951] transition-colors"
-                      >
-                        <FolderOpen className="w-4 h-4" />
-                        Load PSD Templates
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
+              {/* Clean empty workspace — no center prompt box */}
 
               {/* Photoshop Guidelines */}
               {showGuides && (

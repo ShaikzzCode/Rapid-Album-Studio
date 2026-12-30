@@ -1,7 +1,14 @@
 import React, { useRef, useState } from 'react';
-import { FolderOpen, Palette, RotateCcw, Save, Upload, X } from 'lucide-react';
+import { FolderOpen, Minus, Palette, Plus, RotateCcw, Save, Upload, X } from 'lucide-react';
 import defaultThemesJson from '../data/themes.json';
 import { StudioDefaultPaths, StudioSettings, StudioThemeDef, ThemeColors } from '../types/album';
+import { apiPickFolder } from '../utils/fileSystem';
+
+export function applyUiFontSize(px?: number) {
+  const safe = Math.max(10, Math.min(18, Math.round(Number(px) || 13)));
+  document.documentElement.style.setProperty('--app-font-size', `${safe}px`);
+  document.documentElement.style.fontSize = `${safe}px`;
+}
 
 export const BUILTIN_THEMES: StudioThemeDef[] = defaultThemesJson as StudioThemeDef[];
 
@@ -58,6 +65,11 @@ const PATH_FIELDS: Array<{ key: keyof StudioDefaultPaths; label: string; placeho
     key: 'overlays',
     label: 'Assets → Overlays',
     placeholder: 'e.g. D:\\AlbumAssets\\Overlays',
+  },
+  {
+    key: 'defaultImages',
+    label: 'Default Images Folder',
+    placeholder: 'e.g. D:\\Weddings\\SelectedPhotos',
   },
 ];
 
@@ -200,6 +212,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               className="accent-[#E5A93C] w-4 h-4 shrink-0 cursor-pointer"
             />
           </label>
+
+          {/* Global UI Font Size (min 10px, max 18px) */}
+          <div className="px-3 py-2.5 rounded-md bg-[#141417] border border-white/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-zinc-100">UI Font Size</div>
+                <div className="text-[10px] text-zinc-400">
+                  Scales menus, panels, modals, and text globally (Min 10px – Max 18px).
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = Math.max(10, (draft.uiFontSize || 13) - 1);
+                    setDraft((prev) => ({ ...prev, uiFontSize: next }));
+                    applyUiFontSize(next);
+                  }}
+                  className="w-6 h-6 rounded bg-white/8 hover:bg-white/15 border border-white/10 flex items-center justify-center text-zinc-200 cursor-pointer"
+                  title="Decrease font size"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+                <span className="w-10 text-center font-mono-tabular text-xs font-semibold text-[#E5A93C]">
+                  {Math.max(10, Math.min(18, Math.round(draft.uiFontSize || 13)))}px
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = Math.min(18, (draft.uiFontSize || 13) + 1);
+                    setDraft((prev) => ({ ...prev, uiFontSize: next }));
+                    applyUiFontSize(next);
+                  }}
+                  className="w-6 h-6 rounded bg-white/8 hover:bg-white/15 border border-white/10 flex items-center justify-center text-zinc-200 cursor-pointer"
+                  title="Increase font size"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+            <input
+              type="range"
+              min={10}
+              max={18}
+              step={1}
+              value={Math.max(10, Math.min(18, Math.round(draft.uiFontSize || 13)))}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setDraft((prev) => ({ ...prev, uiFontSize: next }));
+                applyUiFontSize(next);
+              }}
+              className="studio-slider w-full"
+            />
+          </div>
 
           {/* Dynamic JSON Themes */}
           <div className="space-y-2.5">
@@ -367,6 +433,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       backgrounds: '',
                       stickers: '',
                       overlays: '',
+                      defaultImages: '',
                     },
                   }))
                 }
@@ -376,20 +443,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
             <p className="text-[10.5px] text-zinc-400 leading-relaxed">
-              Configured local paths automatically load into Templates, Layouts, and Assets whenever you open the app.
+              Configured local paths load immediately on Save and automatically on every app startup.
             </p>
             <div className="space-y-2">
               {PATH_FIELDS.map((f) => (
-                <label key={f.key} className="block space-y-1">
+                <div key={f.key} className="space-y-1">
                   <span className="text-[10.5px] font-medium text-zinc-300">{f.label}</span>
-                  <input
-                    type="text"
-                    value={draft.defaultPaths[f.key]}
-                    onChange={(e) => updatePath(f.key, e.target.value)}
-                    placeholder={f.placeholder}
-                    className="w-full px-2.5 py-1.5 text-[11px] font-mono-tabular bg-[#111114] border border-white/12 rounded text-white placeholder:text-zinc-600 outline-none focus:border-[#E5A93C]"
-                  />
-                </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={draft.defaultPaths[f.key] || ''}
+                      onChange={(e) => updatePath(f.key, e.target.value)}
+                      placeholder={f.placeholder}
+                      className="flex-1 min-w-0 px-2.5 py-1.5 text-[11px] font-mono-tabular bg-[#111114] border border-white/12 rounded text-white placeholder:text-zinc-600 outline-none focus:border-[#E5A93C]"
+                    />
+                    <button
+                      type="button"
+                      title={`Browse ${f.label}`}
+                      onClick={async () => {
+                        try {
+                          const picked = await apiPickFolder(
+                            `Select ${f.label}`,
+                            `settings-${f.key}`,
+                            draft.defaultPaths[f.key] || undefined
+                          );
+                          if (picked.native && picked.path) {
+                            updatePath(f.key, picked.path);
+                          }
+                        } catch {
+                          // ignore cancel
+                        }
+                      }}
+                      className="shrink-0 h-[30px] px-2 rounded bg-white/8 hover:bg-white/15 border border-white/12 text-zinc-200 flex items-center justify-center cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-[#E5A93C]" />
+                    </button>
+                  </div>
+                </div>
               ))}
             </div>
           </div>
@@ -400,6 +490,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             type="button"
             onClick={() => {
               applyThemeColors(resolveActiveThemeColors(settings));
+              applyUiFontSize(settings.uiFontSize);
               onClose();
             }}
             className="px-3 py-1.5 text-xs text-zinc-300 hover:text-white rounded bg-white/8 hover:bg-white/14"

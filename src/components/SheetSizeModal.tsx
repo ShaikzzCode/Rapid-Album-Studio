@@ -9,7 +9,12 @@ interface SheetSizeModalProps {
   spec: SheetSpec;
   onClose: () => void;
   onApply: (nextSpec: SheetSpec) => void;
-  onCreateNew?: (title: string, spec: SheetSpec, bgColor: string) => void;
+  onCreateNew?: (
+    title: string,
+    spec: SheetSpec,
+    bgColor: string,
+    randomBg?: boolean
+  ) => void;
 }
 
 export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
@@ -25,6 +30,14 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
   const [heightIn, setHeightIn] = useState(spec.heightInches);
   const [dpi, setDpi] = useState(spec.dpi);
   const [bgColor, setBgColor] = useState('#ffffff');
+  const [randomBg, setRandomBg] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem('rapidalbum_random_bg');
+      return raw === null ? true : raw === '1';
+    } catch {
+      return true;
+    }
+  });
 
   useEffect(() => {
     if (open) {
@@ -67,7 +80,7 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
     };
 
     if (mode === 'new' && onCreateNew) {
-      onCreateNew(title.trim() || 'Untitled Spread', nextSpec, bgColor);
+      onCreateNew(title.trim() || 'Untitled Spread', nextSpec, bgColor, randomBg);
     } else {
       onApply(nextSpec);
     }
@@ -174,29 +187,54 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
           </div>
 
           {mode === 'new' && (
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] text-zinc-400">Background Color</span>
-              <div className="flex items-center gap-1.5">
-                {['#ffffff', '#0d0d0f', '#f4f1ea', '#1e293b'].map((hex) => (
-                  <button
-                    key={hex}
-                    type="button"
-                    onClick={() => setBgColor(hex)}
-                    style={{ backgroundColor: hex }}
-                    className={`w-5 h-5 rounded-sm border ${
-                      bgColor.toLowerCase() === hex
-                        ? 'border-[#E5A93C] ring-1 ring-[#E5A93C]'
-                        : 'border-white/25'
-                    }`}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] text-zinc-400">Background Color</span>
+                <div className="flex items-center gap-1.5">
+                  {['#ffffff', '#0d0d0f', '#f4f1ea', '#1e293b'].map((hex) => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => setBgColor(hex)}
+                      style={{ backgroundColor: hex }}
+                      className={`w-5 h-5 rounded-sm border ${
+                        bgColor.toLowerCase() === hex
+                          ? 'border-[#E5A93C] ring-1 ring-[#E5A93C]'
+                          : 'border-white/25'
+                      }`}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    value={bgColor}
+                    onChange={(e) => setBgColor(e.target.value)}
+                    className="w-6 h-5 rounded border border-white/25 bg-transparent cursor-pointer"
                   />
-                ))}
-                <input
-                  type="color"
-                  value={bgColor}
-                  onChange={(e) => setBgColor(e.target.value)}
-                  className="w-6 h-5 rounded border border-white/25 bg-transparent cursor-pointer"
-                />
+                </div>
               </div>
+
+              <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded bg-[#121215] border border-white/10 cursor-pointer select-none hover:border-white/20 transition-colors">
+                <div>
+                  <div className="text-[11.5px] font-medium text-zinc-100">Random BG</div>
+                  <div className="text-[10px] text-zinc-400">
+                    Auto-fit a random image from loaded Assets → Backgrounds folder
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={randomBg}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setRandomBg(checked);
+                    try {
+                      localStorage.setItem('rapidalbum_random_bg', checked ? '1' : '0');
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="accent-[#E5A93C] w-4 h-4 shrink-0 cursor-pointer"
+                />
+              </label>
             </div>
           )}
 
@@ -220,7 +258,7 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
             type="submit"
             className="px-4 py-1.5 text-xs font-semibold bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] rounded"
           >
-            {mode === 'new' ? 'Create Empty PSD' : 'Apply Size'}
+            {mode === 'new' ? 'Create Sheet' : 'Apply Size'}
           </button>
         </div>
       </form>

@@ -365,7 +365,23 @@ export async function moveFilesToSubfolder(
 
 // --- Express Local Filesystem Backend API (no browser File System API blocks!) ---
 
-export async function apiPickFolder(title: string): Promise<{ path: string | null; native: boolean }> {
+export async function apiPickFolder(
+  title: string,
+  memoryKey?: string,
+  defaultPath?: string
+): Promise<{ path: string | null; native: boolean }> {
+  if (window.rapidElectron?.openFolderDialog) {
+    try {
+      const picked = await window.rapidElectron.openFolderDialog({
+        title,
+        memoryKey: memoryKey || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        defaultPath,
+      });
+      return { path: picked || null, native: true };
+    } catch {
+      // fall through to server API
+    }
+  }
   const res = await fetch('/api/fs/pick-folder', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -373,6 +389,38 @@ export async function apiPickFolder(title: string): Promise<{ path: string | nul
   });
   const data = await res.json();
   return { path: data.path || null, native: Boolean(data.native) };
+}
+
+export async function apiSavePsdDialog(
+  defaultName: string,
+  defaultDir?: string
+): Promise<{ path: string | null; native: boolean }> {
+  if (window.rapidElectron?.saveFileDialog) {
+    try {
+      const safeName = defaultName.replace(/(\.psd)+$/i, '').trim() || 'spread';
+      const picked = await window.rapidElectron.saveFileDialog({
+        title: 'Save PSD As',
+        memoryKey: 'save-psd',
+        defaultDir,
+        defaultName: `${safeName}.psd`,
+        filters: [{ name: 'Adobe Photoshop Document', extensions: ['psd'] }],
+      });
+      return { path: picked || null, native: true };
+    } catch {
+      // fall through
+    }
+  }
+  return { path: null, native: false };
+}
+
+export async function apiWritePsdFile(
+  filePath: string,
+  buffer: ArrayBuffer
+): Promise<{ ok: boolean; filePath?: string; error?: string }> {
+  if (window.rapidElectron?.writeFile) {
+    return window.rapidElectron.writeFile(filePath, new Uint8Array(buffer));
+  }
+  return { ok: false, error: 'Direct disk write unavailable outside desktop app.' };
 }
 
 export async function apiListDirs(targetPath?: string): Promise<{

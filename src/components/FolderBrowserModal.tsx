@@ -51,7 +51,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-[980] flex items-center justify-center bg-black/70 backdrop-blur-[2px]">
       <div className="w-[540px] max-w-[94vw] max-h-[80vh] flex flex-col bg-[#1b1b1f] border border-white/15 rounded-lg shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/10">
           <div className="flex items-center gap-2">

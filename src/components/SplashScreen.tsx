@@ -237,7 +237,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
                   className="text-[10.5px] font-semibold uppercase tracking-[0.2em]"
                   style={{ color: 'var(--t-accent)' }}
                 >
-                  {themeLabel || 'Studio Edition'}
+                  Studio Edition
                 </span>
                 <span
                   className="text-[11px] font-mono-tabular"

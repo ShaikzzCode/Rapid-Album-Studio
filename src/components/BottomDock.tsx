@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleSlash,
+  ExternalLink,
   FolderInput,
   FolderOpen,
   Image as ImageIcon,
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Trash2,
   Upload,
   Wand2,
 } from 'lucide-react';
@@ -43,6 +45,13 @@ interface BottomDockProps {
   onMoveSelectedToNotUsed: () => void;
   selectedLayerCount: number;
   onOpenAssetsFolder: (category: AssetCategory) => void;
+  onClearAssetsCategory?: (category: AssetCategory) => void;
+  onBatchClipSelectedPhotos?: (photoIds: string[]) => void;
+  isImagesDetached?: boolean;
+  onSplitImagesWindow?: () => void;
+  onDockImagesWindow?: () => void;
+  thumbSize?: number;
+  onChangeThumbSize?: (size: number) => void;
   onApplyAsset: (asset: StudioAsset) => void;
   onBuilderCreateLayout: (count: number, side: BuilderSide, options: BuilderOptions) => void;
   onBuilderQuickClip: (side: BuilderSide, options: BuilderOptions) => void;
@@ -113,6 +122,13 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   onMoveSelectedToNotUsed,
   selectedLayerCount,
   onOpenAssetsFolder,
+  onClearAssetsCategory,
+  onBatchClipSelectedPhotos,
+  isImagesDetached = false,
+  onSplitImagesWindow,
+  onDockImagesWindow,
+  thumbSize: controlledThumbSize,
+  onChangeThumbSize,
   onApplyAsset,
   onBuilderCreateLayout,
   onBuilderQuickClip,
@@ -148,7 +164,14 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   const [builderStroke, setBuilderStroke] = useState(true);
   const [photoFilter, setPhotoFilter] = useState<PhotoFilter>('all');
   const [assetSubTab, setAssetSubTab] = useState<AssetCategory>('masks');
-  const [thumbSize, setThumbSize] = useState<number>(118);
+  const [localThumbSize, setLocalThumbSize] = useState<number>(118);
+  const thumbSize = controlledThumbSize ?? localThumbSize;
+  const setThumbSize = (val: number | ((prev: number) => number)) => {
+    const next = typeof val === 'function' ? val(thumbSize) : val;
+    const clamped = Math.max(60, Math.min(280, next));
+    setLocalThumbSize(clamped);
+    onChangeThumbSize?.(clamped);
+  };
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -454,30 +477,65 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
             </button>
           </div>
         ) : activeTab === 'assets' ? (
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <div className="flex items-center gap-1 bg-[#121215] p-0.5 rounded border border-white/8">
-              {ASSET_TABS.map((sub) => (
-                <button
-                  key={sub.id}
-                  onClick={() => setAssetSubTab(sub.id)}
-                  className={`px-2 py-0.5 text-[11px] font-medium rounded-sm whitespace-nowrap ${
-                    assetSubTab === sub.id
-                      ? 'bg-[#E5A93C] text-[#0D0D0F]'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  {sub.label}
-                </button>
-              ))}
+              {ASSET_TABS.map((sub) => {
+                const isCurr = assetSubTab === sub.id;
+                const catCount = assets.filter((a) => a.category === sub.id && a.isLocal).length;
+                return (
+                  <div
+                    key={sub.id}
+                    className={`flex items-center rounded-sm overflow-hidden transition-colors ${
+                      isCurr
+                        ? 'bg-[#E5A93C] text-[#0D0D0F]'
+                        : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAssetSubTab(sub.id)}
+                      className="px-2 py-0.5 text-[11px] font-medium whitespace-nowrap cursor-pointer"
+                    >
+                      {sub.label}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAssetSubTab(sub.id);
+                        onOpenAssetsFolder(sub.id);
+                      }}
+                      title="Load Folder"
+                      className={`p-1 transition-colors cursor-pointer ${
+                        isCurr
+                          ? 'hover:bg-black/15 text-[#0D0D0F]'
+                          : 'hover:bg-white/10 text-[#E5A93C]'
+                      }`}
+                    >
+                      <FolderOpen className="w-3 h-3" />
+                    </button>
+                    {onClearAssetsCategory && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onClearAssetsCategory(sub.id);
+                        }}
+                        disabled={catCount === 0}
+                        title="Clear Loaded Folder"
+                        className={`p-1 transition-colors cursor-pointer disabled:opacity-30 ${
+                          isCurr
+                            ? 'hover:bg-black/15 text-[#0D0D0F]'
+                            : 'hover:bg-rose-500/20 text-rose-400'
+                        }`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-            <button
-              onClick={() => onOpenAssetsFolder(assetSubTab)}
-              title={`Load local ${assetSubTab} folder from disk`}
-              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium bg-white/8 hover:bg-white/14 text-zinc-200 border border-white/12 rounded whitespace-nowrap"
-            >
-              <FolderOpen className="w-3.5 h-3.5 text-[#E5A93C]" />
-              Load Folder
-            </button>
           </div>
         ) : activeTab === 'pfix' ? (
           <div className="flex items-center gap-2 shrink-0 text-[10.5px] font-mono-tabular text-zinc-400">
@@ -501,9 +559,35 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
 
       {/* Body */}
       {activeTab === 'images' ? (
+        isImagesDetached ? (
+          <div className="flex-1 min-h-0 flex items-center justify-center gap-3 px-4 py-3 text-xs text-zinc-300 bg-[#18181c]">
+            <ExternalLink className="w-4 h-4 text-[#E5A93C]" />
+            <span>Images Browser is open in a separate resizable window.</span>
+            {onDockImagesWindow && (
+              <button
+                type="button"
+                onClick={onDockImagesWindow}
+                className="px-3 py-1 rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] text-xs font-semibold cursor-pointer"
+              >
+                Dock Back Here
+              </button>
+            )}
+          </div>
+        ) : (
         <div className="flex-1 min-h-0 flex flex-col">
           <div className="flex items-center justify-between px-3 py-1 text-[10px] text-zinc-400 border-b border-white/[0.04] shrink-0 gap-2">
             <div className="flex items-center gap-3 overflow-hidden">
+              {onSplitImagesWindow && (
+                <button
+                  type="button"
+                  onClick={onSplitImagesWindow}
+                  title="Detach Images tab into its own resizable window"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/8 hover:bg-[#E5A93C] text-zinc-100 hover:text-[#0D0D0F] border border-white/15 font-semibold whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Split THIS</span>
+                </button>
+              )}
               <span className="font-mono-tabular text-zinc-200 font-semibold whitespace-nowrap">
                 Total: <span className="text-white">{counts.total}</span> · Used:{' '}
                 <span className="text-emerald-400">{counts.used}</span>
@@ -713,6 +797,7 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
             )}
           </div>
         </div>
+        )
       ) : activeTab === 'assets' ? (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {assetSubTab === 'backgrounds' && onGenerateBackground && (
@@ -950,13 +1035,19 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
             <div className="my-1 border-t border-white/10" />
             <button
               onClick={() => {
-                onDoubleClickPhoto(photoMenu.targetIds[0]);
+                if (onBatchClipSelectedPhotos && photoMenu.targetIds.length >= 1) {
+                  onBatchClipSelectedPhotos(photoMenu.targetIds);
+                } else {
+                  onDoubleClickPhoto(photoMenu.targetIds[0]);
+                }
                 setPhotoMenu((p) => ({ ...p, visible: false }));
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F]"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs font-semibold text-[#E5A93C] hover:bg-[#E5A93C] hover:text-[#0D0D0F]"
             >
               <ImageIcon className="w-3.5 h-3.5" />
-              Clip into Selected Slot
+              {photoMenu.targetIds.length > 1
+                ? `Clip Selected (${photoMenu.targetIds.length})`
+                : 'Clip'}
             </button>
           </div>
         </div>

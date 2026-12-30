@@ -416,6 +416,7 @@ export interface StudioDefaultPaths {
   backgrounds: string;
   stickers: string;
   overlays: string;
+  defaultImages?: string;
 }
 
 export interface StudioSettings {
@@ -424,6 +425,7 @@ export interface StudioSettings {
   customColors?: ThemeColors;
   useCustomColors?: boolean;
   showTooltips?: boolean;
+  uiFontSize?: number; // 10..18px
   defaultPaths: StudioDefaultPaths;
 }
 
@@ -624,6 +626,9 @@ export interface AlbumSheet {
   layers: AlbumLayer[]; // bottom-to-top order (Photoshop stack)
   guides: GuideLine[];
   templateId?: string;
+  filePath?: string;
+  savedAt?: number;
+  isDirty?: boolean;
   smartObjectSource?: SmartObjectSourceRef;
 }
 

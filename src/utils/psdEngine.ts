@@ -23,6 +23,7 @@ import {
 } from '../data/demoLibrary';
 import { renderBrushStrokesToContext } from './brushEngine';
 import { isPFixModified, renderPFixToCanvas } from './pfixEngine';
+import { canvasToJpegWithDpi } from './jpegDpi';
 import { getSmartObjectBuffer } from './smartObjectStore';
 import { bakePerspectiveWarpToCanvas, isPerspectiveIdentity } from './homography';
 export { renderBrushStrokesToContext } from './brushEngine';
@@ -4035,7 +4036,11 @@ export async function renderSheetToDataUrl(
   return out;
 }
 
-export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
+export async function buildSheetJpgBytes(
+  sheet: AlbumSheet,
+  overrideDpi?: number,
+  quality = 0.93
+): Promise<Uint8Array> {
   if (document.fonts) {
     try {
       await document.fonts.ready;
@@ -4044,8 +4049,9 @@ export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
     }
   }
 
-  const w = Math.round(sheet.spec.widthInches * sheet.spec.dpi);
-  const h = Math.round(sheet.spec.heightInches * sheet.spec.dpi);
+  const effectiveDpi = overrideDpi || sheet.spec.dpi;
+  const w = Math.round(sheet.spec.widthInches * effectiveDpi);
+  const h = Math.round(sheet.spec.heightInches * effectiveDpi);
   const scaleX = w / sheet.spec.workWidth;
   const scaleY = h / sheet.spec.workHeight;
   const avgScale = (scaleX + scaleY) / 2;
@@ -4254,23 +4260,20 @@ export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
     tmpLayer.height = 0;
   }
 
-  await new Promise<void>((resolve) => {
-    canvas.toBlob(
-      (blob) => {
-        if (!blob) {
-          resolve();
-          return;
-        }
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${sheet.title.replace(/(\.psd)+$/i, '').replace(/\s+/g, '_')}.jpg`;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
-        resolve();
-      },
-      'image/jpeg',
-      0.93
-    );
-  });
+  const jpegBytes = await canvasToJpegWithDpi(canvas, effectiveDpi, quality);
+  canvas.width = 0;
+  canvas.height = 0;
+  return jpegBytes;
+}
+
+export async function exportSheetToJpg(sheet: AlbumSheet): Promise<void> {
+  const bytes = await buildSheetJpgBytes(sheet, sheet.spec.dpi, 0.93);
+  const safeCopy = new Uint8Array(bytes);
+  const blob = new Blob([safeCopy], { type: 'image/jpeg' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${sheet.title.replace(/(\.psd)+$/i, '').replace(/\s+/g, '_')}.jpg`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }

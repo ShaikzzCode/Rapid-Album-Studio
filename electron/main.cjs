@@ -1,10 +1,393 @@
-const { app, BrowserWindow, Menu } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const http = require('http');
 const net = require('net');
+const fs = require('fs');
 
-let mainWindow;
+// Hardware GPU acceleration flags for lag-free 12x36 300-DPI canvas rendering
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+
+let mainWindow = null;
+let splitImagesWindow = null;
 let activePort = 3000;
+let lastSplitState = null;
+let isForceQuitting = false;
+
+function getDialogDirsPath() {
+  return path.join(app.getPath('userData'), 'dialog-dirs.json');
+}
+
+function getWorkRecordsPath() {
+  return path.join(app.getPath('userData'), 'rapid_work_records.json');
+}
+
+function readDialogDirs() {
+  try {
+    const p = getDialogDirsPath();
+    if (!fs.existsSync(p)) return {};
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveDialogDir(key, dirPath) {
+  if (!key || !dirPath || typeof dirPath !== 'string') return;
+  try {
+    const dirs = readDialogDirs();
+    dirs[key] = dirPath;
+    fs.mkdirSync(path.dirname(getDialogDirsPath()), { recursive: true });
+    fs.writeFileSync(getDialogDirsPath(), JSON.stringify(dirs, null, 2), 'utf8');
+  } catch {
+    // ignore
+  }
+}
+
+function readWorkRecords() {
+  try {
+    const p = getWorkRecordsPath();
+    if (!fs.existsSync(p)) return [];
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeWorkRecords(records) {
+  try {
+    const p = getWorkRecordsPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(records, null, 2), 'utf8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function registerIpcHandlers() {
+  // Native Windows Folder Picker
+  ipcMain.handle('dialog:open-folder', async (_event, opts = {}) => {
+    const title = typeof opts.title === 'string' ? opts.title : 'Select Folder';
+    const memoryKey = typeof opts.memoryKey === 'string' ? opts.memoryKey : 'default';
+    const dirs = readDialogDirs();
+    const defaultPath =
+      typeof opts.defaultPath === 'string' && opts.defaultPath.trim() && fs.existsSync(opts.defaultPath.trim())
+        ? opts.defaultPath.trim()
+        : dirs[memoryKey] && fs.existsSync(dirs[memoryKey])
+        ? dirs[memoryKey]
+        : undefined;
+
+    const owner = BrowserWindow.fromWebContents(_event.sender) || mainWindow;
+    const res = await dialog.showOpenDialog(owner, {
+      title,
+      defaultPath,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return null;
+    }
+    const chosen = res.filePaths[0];
+    saveDialogDir(memoryKey, chosen);
+    return chosen;
+  });
+
+  // Native Windows File Picker
+  ipcMain.handle('dialog:open-files', async (_event, opts = {}) => {
+    const title = typeof opts.title === 'string' ? opts.title : 'Open Files';
+    const memoryKey = typeof opts.memoryKey === 'string' ? opts.memoryKey : 'files';
+    const dirs = readDialogDirs();
+    const defaultPath =
+      typeof opts.defaultPath === 'string' && opts.defaultPath.trim() && fs.existsSync(opts.defaultPath.trim())
+        ? opts.defaultPath.trim()
+        : dirs[memoryKey] && fs.existsSync(dirs[memoryKey])
+        ? dirs[memoryKey]
+        : undefined;
+
+    const filters = Array.isArray(opts.filters)
+      ? opts.filters
+      : [{ name: 'Images & PSD', extensions: ['psd', 'jpg', 'jpeg', 'png', 'webp', 'avif'] }];
+
+    const properties = ['openFile'];
+    if (opts.multiple !== false) properties.push('multiSelections');
+
+    const owner = BrowserWindow.fromWebContents(_event.sender) || mainWindow;
+    const res = await dialog.showOpenDialog(owner, {
+      title,
+      defaultPath,
+      filters,
+      properties,
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+      return [];
+    }
+    saveDialogDir(memoryKey, path.dirname(res.filePaths[0]));
+    return res.filePaths;
+  });
+
+  // Native Windows Save File Dialog (*.psd)
+  ipcMain.handle('dialog:save-file', async (_event, opts = {}) => {
+    const title = typeof opts.title === 'string' ? opts.title : 'Save PSD File';
+    const memoryKey = typeof opts.memoryKey === 'string' ? opts.memoryKey : 'save-psd';
+    const defaultName =
+      typeof opts.defaultName === 'string' && opts.defaultName.trim()
+        ? opts.defaultName.trim()
+        : 'spread.psd';
+    const dirs = readDialogDirs();
+    const baseDir =
+      typeof opts.defaultDir === 'string' && opts.defaultDir.trim() && fs.existsSync(opts.defaultDir.trim())
+        ? opts.defaultDir.trim()
+        : dirs[memoryKey] && fs.existsSync(dirs[memoryKey])
+        ? dirs[memoryKey]
+        : app.getPath('documents');
+
+    const filters = Array.isArray(opts.filters)
+      ? opts.filters
+      : [{ name: 'Adobe Photoshop Document', extensions: ['psd'] }];
+
+    const owner = BrowserWindow.fromWebContents(_event.sender) || mainWindow;
+    const res = await dialog.showSaveDialog(owner, {
+      title,
+      defaultPath: path.join(baseDir, defaultName),
+      filters,
+    });
+    if (res.canceled || !res.filePath) return null;
+    saveDialogDir(memoryKey, path.dirname(res.filePath));
+    return res.filePath;
+  });
+
+  // Direct silent PSD write (Ctrl+S / Ctrl+Shift+S)
+  ipcMain.handle('fs:write-file', async (_event, filePath, data) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { ok: false, error: 'Invalid file path' };
+    }
+    try {
+      const resolved = path.resolve(filePath);
+      if (path.extname(resolved).toLowerCase() !== '.psd') {
+        return { ok: false, error: 'Only .psd files can be written directly' };
+      }
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : data instanceof Uint8Array
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : data instanceof ArrayBuffer
+        ? Buffer.from(data)
+        : null;
+      if (!buf) {
+        return { ok: false, error: 'Invalid binary buffer' };
+      }
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      const tmp = `${resolved}.rapidtmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, resolved);
+      return { ok: true, filePath: resolved, bytes: buf.length };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : 'Write failed' };
+    }
+  });
+
+  // Batch binary write for Auto Album & PDF Converter (.psd, .jpg, .jpeg, .pdf)
+  ipcMain.handle('fs:save-binary', async (_event, filePath, data) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { ok: false, error: 'Invalid file path' };
+    }
+    try {
+      const resolved = path.resolve(filePath);
+      const ext = path.extname(resolved).toLowerCase();
+      if (!['.psd', '.jpg', '.jpeg', '.pdf'].includes(ext)) {
+        return { ok: false, error: `Unsupported extension: ${ext}` };
+      }
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : data instanceof Uint8Array
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : data instanceof ArrayBuffer
+        ? Buffer.from(data)
+        : null;
+      if (!buf) {
+        return { ok: false, error: 'Invalid binary buffer' };
+      }
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      const tmp = `${resolved}.rapidtmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, resolved);
+      return { ok: true, filePath: resolved, bytes: buf.length };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : 'Write failed' };
+    }
+  });
+
+  // List files in a folder filtered by allowed extensions
+  ipcMain.handle('fs:list-files', async (_event, dirPath, extensions) => {
+    if (typeof dirPath !== 'string' || !dirPath.trim()) {
+      return [];
+    }
+    try {
+      const resolved = path.resolve(dirPath);
+      const allowed = Array.isArray(extensions)
+        ? new Set(extensions.map((e) => String(e).toLowerCase()))
+        : null;
+      const entries = fs.readdirSync(resolved, { withFileTypes: true });
+      const files = [];
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        if (allowed && !allowed.has(ext)) continue;
+        const full = path.join(resolved, entry.name);
+        try {
+          const stat = fs.statSync(full);
+          files.push({ name: entry.name, path: full, size: stat.size });
+        } catch {
+          // skip unreadable file
+        }
+      }
+      files.sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+      );
+      return files;
+    } catch {
+      return [];
+    }
+  });
+
+  // Read binary file bytes from disk (used by PDF Converter for .psd / .jpg batch conversion)
+  ipcMain.handle('fs:read-file', async (_event, filePath) => {
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { ok: false, error: 'Invalid file path' };
+    }
+    try {
+      const resolved = path.resolve(filePath);
+      const buf = fs.readFileSync(resolved);
+      return { ok: true, data: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : 'Read failed' };
+    }
+  });
+
+  // Open folder in Windows Explorer
+  ipcMain.handle('shell:open-path', async (_event, targetPath) => {
+    if (typeof targetPath !== 'string' || !targetPath.trim()) {
+      return { ok: false };
+    }
+    try {
+      const errMsg = await shell.openPath(path.resolve(targetPath));
+      return { ok: !errMsg, error: errMsg || undefined };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : 'Open failed' };
+    }
+  });
+
+  // Confirm full app exit after renderer finishes checking/saving all dirty sheets
+  ipcMain.handle('app:confirm-exit', async () => {
+    isForceQuitting = true;
+    if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+      splitImagesWindow.destroy();
+      splitImagesWindow = null;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy();
+      mainWindow = null;
+    }
+    app.quit();
+    return { ok: true };
+  });
+
+  // Work records persistence (rapid_work_records.json inside userData)
+  ipcMain.handle('work-records:load', async () => {
+    return {
+      filePath: getWorkRecordsPath(),
+      records: readWorkRecords(),
+    };
+  });
+
+  ipcMain.handle('work-records:append', async (_event, record) => {
+    if (!record || typeof record !== 'object') {
+      return { ok: false, error: 'Invalid record' };
+    }
+    const existing = readWorkRecords();
+    const next = [record, ...existing].slice(0, 5000);
+    const ok = writeWorkRecords(next);
+    return { ok, filePath: getWorkRecordsPath(), count: next.length };
+  });
+
+  ipcMain.handle('work-records:clear', async () => {
+    const ok = writeWorkRecords([]);
+    return { ok, filePath: getWorkRecordsPath() };
+  });
+
+  // Detachable Full Images Browser Window ("Split THIS")
+  ipcMain.handle('split-images:open', async (_event, initialBounds) => {
+    if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+      splitImagesWindow.focus();
+      return { ok: true, alreadyOpen: true };
+    }
+    const width = Math.max(480, Math.round((initialBounds && initialBounds.width) || 1080));
+    const height = Math.max(260, Math.round((initialBounds && initialBounds.height) || 380));
+
+    splitImagesWindow = new BrowserWindow({
+      width,
+      height,
+      minWidth: 420,
+      minHeight: 240,
+      title: 'RapidAlbum Studio — Images Browser',
+      icon: path.join(__dirname, 'icon.ico'),
+      autoHideMenuBar: true,
+      backgroundColor: '#1E1E1E',
+      resizable: true,
+      webPreferences: {
+        nodeIntegration: false,
+        contextIsolation: true,
+        preload: path.join(__dirname, 'preload.cjs'),
+      },
+    });
+    splitImagesWindow.setMenuBarVisibility(false);
+
+    const url = `http://127.0.0.1:${activePort}/?split=images`;
+    splitImagesWindow.loadURL(url).catch(() => {
+      splitImagesWindow?.loadFile(path.join(__dirname, '../dist/index.html'), {
+        query: { split: 'images' },
+      });
+    });
+
+    splitImagesWindow.webContents.on('did-finish-load', () => {
+      if (lastSplitState && splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+        splitImagesWindow.webContents.send('split-images:state', lastSplitState);
+      }
+    });
+
+    splitImagesWindow.on('closed', () => {
+      splitImagesWindow = null;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('split-images:closed');
+      }
+    });
+
+    return { ok: true };
+  });
+
+  ipcMain.handle('split-images:close', async () => {
+    if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+      splitImagesWindow.close();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.on('split-images:send-state', (_event, state) => {
+    lastSplitState = state;
+    if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+      splitImagesWindow.webContents.send('split-images:state', state);
+    }
+  });
+
+  ipcMain.on('split-images:send-action', (_event, action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('split-images:action', action);
+    }
+  });
+}
 
 // Automatically ek khali port dhoondhne ka function
 function getFreePort(startPort) {
@@ -29,15 +412,15 @@ function createWindow(port) {
     backgroundColor: '#121214',
     webPreferences: {
       nodeIntegration: false,
-      contextIsolation: true
-    }
+      contextIsolation: true,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
   });
   mainWindow.setMenuBarVisibility(false);
 
   // Prevent bare Alt key press from ever stealing focus to native window menu bar (Photoshop behavior!)
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.key === 'Alt' && !input.control && !input.meta) {
-      // Allow Alt to reach renderer (for eyedropper/modifiers) while stopping native Windows menu activation
       mainWindow.setMenuBarVisibility(false);
     }
   });
@@ -45,7 +428,19 @@ function createWindow(port) {
   mainWindow.maximize();
   mainWindow.loadURL(`http://127.0.0.1:${port}`);
 
+  // Real Photoshop Full-App Close Guard (X button, Alt+F4, File -> Exit)
+  mainWindow.on('close', (event) => {
+    if (isForceQuitting) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      event.preventDefault();
+      mainWindow.webContents.send('app:close-requested');
+    }
+  });
+
   mainWindow.on('closed', () => {
+    if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
+      splitImagesWindow.close();
+    }
     mainWindow = null;
   });
 }
@@ -54,32 +449,40 @@ function waitForServer(port, callback) {
   let attempts = 0;
   const interval = setInterval(() => {
     attempts++;
-    http.get(`http://127.0.0.1:${port}`, (res) => {
-      if (res.statusCode === 200 || res.statusCode === 304) {
-        clearInterval(interval);
-        callback(port);
-      }
-    }).on('error', () => {
-      if (attempts > 30) {
-        clearInterval(interval);
-        if (!mainWindow) {
-          mainWindow = new BrowserWindow({
-            width: 1400,
-            height: 900,
-            icon: path.join(__dirname, 'icon.ico'),
-            autoHideMenuBar: true,
-            backgroundColor: '#121214'
-          });
-          mainWindow.maximize();
-          mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    http
+      .get(`http://127.0.0.1:${port}`, (res) => {
+        if (res.statusCode === 200 || res.statusCode === 304) {
+          clearInterval(interval);
+          callback(port);
         }
-      }
-    });
+      })
+      .on('error', () => {
+        if (attempts > 30) {
+          clearInterval(interval);
+          if (!mainWindow) {
+            mainWindow = new BrowserWindow({
+              width: 1400,
+              height: 900,
+              icon: path.join(__dirname, 'icon.ico'),
+              autoHideMenuBar: true,
+              backgroundColor: '#121214',
+              webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: true,
+                preload: path.join(__dirname, 'preload.cjs'),
+              },
+            });
+            mainWindow.maximize();
+            mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+          }
+        }
+      });
   }, 200);
 }
 
 app.whenReady().then(async () => {
-  // Pehle free port check karega (3000 busy hua toh 3001, 3002... le lega)
+  registerIpcHandlers();
+
   activePort = await getFreePort(3000);
   process.env.PORT = String(activePort);
   process.env.NODE_ENV = 'production';

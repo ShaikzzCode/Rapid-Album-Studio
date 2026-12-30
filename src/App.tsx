@@ -28,6 +28,7 @@ import {
   ShapeToolOptions,
   SheetSpec,
   StudioAsset,
+  StudioDefaultPaths,
   StudioSettings,
   ToastNotice,
   ToolMode,
@@ -42,11 +43,14 @@ import {
 import {
   apiMoveFiles,
   apiPickFolder,
+  apiSavePsdDialog,
   apiScanImages,
   apiScanPsds,
+  apiWritePsdFile,
   generateFastThumbnail,
   moveFilesToSubfolder,
   normalizeMaskImageToAlpha,
+  readDimensionsFastFromFile,
   readPhotosFromDirectory,
   readPhotosFromFileList,
 } from './utils/fileSystem';
@@ -78,6 +82,7 @@ import {
   BUILTIN_THEMES,
   SettingsModal,
   applyThemeColors,
+  applyUiFontSize,
   resolveActiveThemeColors,
 } from './components/SettingsModal';
 import { ContextMenu, ContextMenuAction } from './components/ContextMenu';
@@ -91,6 +96,12 @@ import { AdjustmentModal } from './components/AdjustmentModal';
 import { HistoryPanel } from './components/HistoryPanel';
 import { StudioTooltip } from './components/StudioTooltip';
 import { SplashScreen } from './components/SplashScreen';
+import { HomeScreen } from './components/HomeScreen';
+import { AutoAlbumModal } from './components/AutoAlbumModal';
+import { PdfConverterModal } from './components/PdfConverterModal';
+import { WorkRecordsModal } from './components/WorkRecordsModal';
+import type { SplitImagesAction, SplitImagesPayload } from './components/SplitImagesWindow';
+import { appendWorkRecord } from './utils/workRecords';
 import { PFixInteractiveTool } from './components/PFixPanel';
 import { applySeamlessPatchBlendAsync, applySpotHealBlend } from './utils/patchBlender';
 import { runAutoRemoveBgMask } from './utils/bgRemoval';
@@ -206,10 +217,20 @@ function cloneLayerDeep(l: AlbumLayer): AlbumLayer {
       ? { ...l.photoMask, strokes: l.photoMask.strokes.map(cloneStroke) }
       : undefined,
     smartObjectData: l.smartObjectData ? shallowCloneSheet(l.smartObjectData) : undefined,
+    pfix: l.pfix ? clonePFixSettings(l.pfix) : undefined,
+    pfixHistory: l.pfixHistory ? l.pfixHistory.map(clonePFixSettings) : undefined,
+    pfixRedoHistory: l.pfixRedoHistory ? l.pfixRedoHistory.map(clonePFixSettings) : undefined,
     clippedPhoto: l.clippedPhoto
       ? {
           ...l.clippedPhoto,
           lockedRect: l.clippedPhoto.lockedRect ? { ...l.clippedPhoto.lockedRect } : undefined,
+          pfix: l.clippedPhoto.pfix ? clonePFixSettings(l.clippedPhoto.pfix) : undefined,
+          pfixHistory: l.clippedPhoto.pfixHistory
+            ? l.clippedPhoto.pfixHistory.map(clonePFixSettings)
+            : undefined,
+          pfixRedoHistory: l.clippedPhoto.pfixRedoHistory
+            ? l.clippedPhoto.pfixRedoHistory.map(clonePFixSettings)
+            : undefined,
           smartObjectData: l.clippedPhoto.smartObjectData
             ? shallowCloneSheet(l.clippedPhoto.smartObjectData)
             : undefined,
@@ -463,7 +484,9 @@ export default function App() {
         backgrounds: '',
         stickers: '',
         overlays: '',
+        defaultImages: '',
       },
+      uiFontSize: 13,
     };
     try {
       const raw = localStorage.getItem('rapidalbum_studio_settings');
@@ -476,6 +499,10 @@ export default function App() {
           customThemes: Array.isArray(parsed.customThemes) ? parsed.customThemes : [],
           customColors: parsed.customColors || undefined,
           useCustomColors: Boolean(parsed.useCustomColors),
+          uiFontSize:
+            typeof parsed.uiFontSize === 'number'
+              ? Math.max(10, Math.min(18, Math.round(parsed.uiFontSize)))
+              : 13,
         };
       }
     } catch {
@@ -487,12 +514,58 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', studioSettings.theme);
     applyThemeColors(resolveActiveThemeColors(studioSettings));
+    applyUiFontSize(studioSettings.uiFontSize);
   }, [studioSettings]);
 
   const [showSplash, setShowSplash] = useState<boolean>(true);
+  const showSplashRef = useRef<boolean>(showSplash);
+  showSplashRef.current = showSplash;
+
+  const [showHome, setShowHome] = useState<boolean>(true);
+  const showHomeRef = useRef<boolean>(showHome);
+  showHomeRef.current = showHome;
+  const [autoAlbumOpen, setAutoAlbumOpen] = useState<boolean>(false);
+  const autoAlbumSaveBgRef = useRef<boolean>(true);
+  const [pdfConverterOpen, setPdfConverterOpen] = useState<boolean>(false);
+
+  const [workRecordsOpen, setWorkRecordsOpen] = useState<boolean>(false);
+  const [closePromptDocId, setClosePromptDocId] = useState<string | null>(null);
+  const [pendingCanvasPsdDrop, setPendingCanvasPsdDrop] = useState<File[] | null>(null);
+  const [isPlacingPsdLayers, setIsPlacingPsdLayers] = useState<boolean>(false);
+  const copiedLayersRef = useRef<{
+    layers: AlbumLayer[];
+    sourceDocId: string;
+    pasteCount: number;
+  } | null>(null);
+  const [isAppExitFlow, setIsAppExitFlow] = useState<boolean>(false);
+  const isAppExitFlowRef = useRef<boolean>(false);
+  isAppExitFlowRef.current = isAppExitFlow;
+  const [exitQueue, setExitQueue] = useState<string[]>([]);
+  const exitQueueRef = useRef<string[]>([]);
+  exitQueueRef.current = exitQueue;
+  const [isImagesDetached, setIsImagesDetached] = useState<boolean>(false);
+  const [thumbSize, setThumbSize] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('rapidalbum_thumb_size'));
+      if (Number.isFinite(v) && v >= 76 && v <= 260) return v;
+    } catch {
+      // ignore
+    }
+    return 118;
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('rapidalbum_thumb_size', String(thumbSize));
+    } catch {
+      // ignore
+    }
+  }, [thumbSize]);
 
   const [copiedStyle, setCopiedStyle] = useState<CopiedLayerStyle | null>(null);
   const autoLoadedDefaultsRef = useRef(false);
+  const loadAllDefaultsRef = useRef<((dp: StudioDefaultPaths, announce?: boolean) => void) | null>(
+    null
+  );
 
   // Multi-layer selection + independent clipped photo vs placeholder box target!
   const [selectedLayerIds, setSelectedLayerIds] = useState<string[]>([]);
@@ -789,6 +862,8 @@ export default function App() {
   const mutateSheet = useCallback(
     (updater: (prev: AlbumSheet) => AlbumSheet, commitHistory = true, label = 'Document Edit') => {
       setSheet((prev) => {
+        const next = updater(prev);
+        if (next === prev) return prev;
         if (commitHistory) {
           setHistoryPast((past) => [...past.slice(-99), makeHistoryRecord(prev, label)]);
           setHistoryFuture([]);
@@ -796,7 +871,7 @@ export default function App() {
         } else if (!historySnapshotRef.current) {
           historySnapshotRef.current = shallowCloneSheet(prev);
         }
-        return updater(prev);
+        return next.isDirty ? next : { ...next, isDirty: true };
       });
     },
     [setSheet]
@@ -1548,12 +1623,15 @@ export default function App() {
       setStudioSettings(next);
       document.documentElement.setAttribute('data-theme', next.theme);
       applyThemeColors(resolveActiveThemeColors(next));
+      applyUiFontSize(next.uiFontSize);
       try {
         localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
       } catch {
         // ignore storage quota errors
       }
-      pushToast('Studio settings saved.', 'success');
+      // Immediately reload all configured default paths without requiring restart
+      loadAllDefaultsRef.current?.(next.defaultPaths, true);
+      pushToast('Studio settings saved & folders synced.', 'success');
     },
     [pushToast]
   );
@@ -1562,12 +1640,6 @@ export default function App() {
     () => resolveActiveThemeColors(studioSettings),
     [studioSettings]
   );
-
-  const activeThemeLabel = useMemo(() => {
-    if (studioSettings.useCustomColors) return 'Custom Theme';
-    const all = [...BUILTIN_THEMES, ...(studioSettings.customThemes || [])];
-    return all.find((t) => t.id === studioSettings.theme)?.label || BUILTIN_THEMES[0].label;
-  }, [studioSettings]);
 
   const handleNewEmptyLayer = useCallback(() => {
     const layer: AlbumLayer = {
@@ -1944,12 +2016,33 @@ export default function App() {
   }, []);
 
   const handleCreateNewEmptyPsd = useCallback(
-    (title: string, spec: SheetSpec, bgColor: string) => {
+    (title: string, spec: SheetSpec, bgColor: string, randomBg?: boolean) => {
+      let baseLayer = createBaseBackgroundLayer(spec.workWidth, spec.workHeight, bgColor);
+      let appliedBgName: string | null = null;
+      if (randomBg) {
+        const localBgs = assets.filter((a) => a.category === 'backgrounds' && a.isLocal);
+        const bgPool =
+          localBgs.length > 0
+            ? localBgs
+            : assets.filter((a) => a.category === 'backgrounds');
+        if (bgPool.length > 0) {
+          const picked = bgPool[Math.floor(Math.random() * bgPool.length)];
+          appliedBgName = picked.name;
+          baseLayer = {
+            ...baseLayer,
+            name: `Background — ${picked.name}`,
+            bgColor: picked.bgColor || bgColor,
+            bgGradient: picked.bgGradient,
+            bgImageSrc: picked.isLocal ? picked.src : undefined,
+            bgModified: true,
+          };
+        }
+      }
       const blank: AlbumSheet = {
         id: `sheet-${Date.now()}`,
         title,
         spec,
-        layers: [createBaseBackgroundLayer(spec.workWidth, spec.workHeight, bgColor)],
+        layers: [baseLayer],
         guides: [],
       };
       setDocs((prev) => {
@@ -1965,80 +2058,93 @@ export default function App() {
       setCropEditLayerId(null);
       setZoomMode('fit', blank.id);
       pushToast(
-        `Created empty PSD "${title}" (${spec.widthInches}×${spec.heightInches} in @ ${spec.dpi} DPI)`,
+        appliedBgName
+          ? `Created "${title}" with random BG "${appliedBgName}"`
+          : `Created sheet "${title}" (${spec.widthInches}×${spec.heightInches} in @ ${spec.dpi} DPI)`,
         'success'
       );
     },
-    [pushToast, setZoomMode]
+    [assets, pushToast, setZoomMode]
   );
 
-  // Close specific PSD tab and revoke its temporary blob URLs!
+  // Immediately close a document tab without prompting (used after Save / Don't Save & Close)
+  const forceCloseDoc = useCallback((docId: string) => {
+    setClosePromptDocId((cur) => (cur === docId ? null : cur));
+    setDocs((prev) => {
+      const closing = prev.find((d) => d.id === docId);
+      if (closing && !closing.smartObjectSource) {
+        const retainedUrls = new Set<string>(photosRef.current.map((p) => p.src));
+        const collectUrls = (doc: AlbumSheet) => {
+          for (const l of doc.layers) {
+            for (const u of [
+              l.imageSrc,
+              l.nativeSrc,
+              l.pfixOriginalSrc,
+              l.pfixPreviewSrc,
+              l.originalShapeSrc,
+              l.bgImageSrc,
+              l.layerMaskSrc,
+              l.clippedPhoto?.src,
+              l.clippedPhoto?.nativeSrc,
+              l.clippedPhoto?.pfixOriginalSrc,
+              l.clippedPhoto?.pfixPreviewSrc,
+            ]) {
+              if (u) retainedUrls.add(u);
+            }
+            if (l.smartObjectData) collectUrls(l.smartObjectData);
+            if (l.clippedPhoto?.smartObjectData) collectUrls(l.clippedPhoto.smartObjectData);
+          }
+        };
+        for (const d of prev) {
+          if (d.id !== docId) collectUrls(d);
+        }
+        for (const l of closing.layers) {
+          for (const u of [l.imageSrc, l.originalShapeSrc, l.bgImageSrc]) {
+            if (u && u.startsWith('blob:') && !retainedUrls.has(u)) {
+              try {
+                URL.revokeObjectURL(u);
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+      const remaining = prev.filter((d) => d.id !== docId);
+      if (remaining.length === 0) {
+        setActiveDocId('');
+        return [];
+      }
+      if (activeDocIdRef.current === docId) {
+        setActiveDocId(remaining[remaining.length - 1].id);
+      }
+      return remaining;
+    });
+    setHistoryPast([]);
+    setHistoryFuture([]);
+    historySnapshotRef.current = null;
+    setSelectedLayerIds([]);
+    setSelectedClipTarget('slot');
+    setCropEditLayerId(null);
+    setCamerasByDocId((prev) => {
+      if (!(docId in prev)) return prev;
+      const next = { ...prev };
+      delete next[docId];
+      return next;
+    });
+  }, []);
+
+  // Guarded close (used by tab X button and Ctrl+W): prompts if sheet has unsaved * changes
   const handleCloseDoc = useCallback(
     (docId: string) => {
-      setDocs((prev) => {
-        const closing = prev.find((d) => d.id === docId);
-        if (closing && !closing.smartObjectSource) {
-          const retainedUrls = new Set<string>(photosRef.current.map((p) => p.src));
-          const collectUrls = (doc: AlbumSheet) => {
-            for (const l of doc.layers) {
-              for (const u of [
-                l.imageSrc,
-                l.nativeSrc,
-                l.pfixOriginalSrc,
-                l.pfixPreviewSrc,
-                l.originalShapeSrc,
-                l.bgImageSrc,
-                l.layerMaskSrc,
-                l.clippedPhoto?.src,
-                l.clippedPhoto?.nativeSrc,
-                l.clippedPhoto?.pfixOriginalSrc,
-                l.clippedPhoto?.pfixPreviewSrc,
-              ]) {
-                if (u) retainedUrls.add(u);
-              }
-              if (l.smartObjectData) collectUrls(l.smartObjectData);
-              if (l.clippedPhoto?.smartObjectData) collectUrls(l.clippedPhoto.smartObjectData);
-            }
-          };
-          for (const d of prev) {
-            if (d.id !== docId) collectUrls(d);
-          }
-          for (const l of closing.layers) {
-            for (const u of [l.imageSrc, l.originalShapeSrc, l.bgImageSrc]) {
-              if (u && u.startsWith('blob:') && !retainedUrls.has(u)) {
-                try {
-                  URL.revokeObjectURL(u);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-          }
-        }
-        const remaining = prev.filter((d) => d.id !== docId);
-        if (remaining.length === 0) {
-          setActiveDocId('');
-          return [];
-        }
-        if (activeDocIdRef.current === docId) {
-          setActiveDocId(remaining[remaining.length - 1].id);
-        }
-        return remaining;
-      });
-      setHistoryPast([]);
-      setHistoryFuture([]);
-      historySnapshotRef.current = null;
-      setSelectedLayerIds([]);
-      setSelectedClipTarget('slot');
-      setCropEditLayerId(null);
-      setCamerasByDocId((prev) => {
-        if (!(docId in prev)) return prev;
-        const next = { ...prev };
-        delete next[docId];
-        return next;
-      });
+      const target = docsRef.current.find((d) => d.id === docId);
+      if (!target || !target.isDirty) {
+        forceCloseDoc(docId);
+        return;
+      }
+      setClosePromptDocId(docId);
     },
-    []
+    [forceCloseDoc]
   );
 
   const handleAddStandaloneMaskLayer = useCallback(
@@ -2573,9 +2679,13 @@ export default function App() {
 
         setDocs((prev) =>
           prev.map((d) => {
+            if (d.id === soDoc.id) {
+              return { ...d, isDirty: false, savedAt: Date.now() };
+            }
             if (d.id !== srcRef.parentDocId) return d;
             return {
               ...d,
+              isDirty: true,
               layers: d.layers.map((l) => {
                 if (srcRef.targetKind === 'clip_photo' && l.clippedPhoto) {
                   const matchesClip =
@@ -5565,6 +5675,361 @@ export default function App() {
     [handleSelectTemplate, pushToast]
   );
 
+  // Place dropped .psd file(s) as editable layers directly into the active sheet (after OK confirmation)
+  const handlePlacePsdFilesAsLayers = useCallback(
+    async (files: File[]) => {
+      if (!files.length || docsRef.current.length === 0) return;
+      setIsPlacingPsdLayers(true);
+      try {
+        const curSheet = latestSheetRef.current;
+        const workW = Math.max(1, curSheet.spec.workWidth);
+        const workH = Math.max(1, curSheet.spec.workHeight);
+        const hasExistingBg = curSheet.layers.some((l) => l.type === 'background');
+        const allImported: AlbumLayer[] = [];
+
+        for (const file of files) {
+          try {
+            const tpl = await indexLocalPsdFile(file);
+            const psdW = Math.max(1, Math.round(tpl.width || workW));
+            const psdH = Math.max(1, Math.round(tpl.height || workH));
+            const fitScale = Math.min(1, workW / psdW, workH / psdH);
+            const targetW = Math.max(1, Math.round(psdW * fitScale));
+            const targetH = Math.max(1, Math.round(psdH * fitScale));
+            const offsetX = Math.round((workW - targetW) / 2);
+            const offsetY = Math.round((workH - targetH) / 2);
+
+            const { layers: parsedLayers } = await loadPsdTemplateToLayers(tpl, targetW, targetH);
+            const hasNonBg = parsedLayers.some((l) => l.type !== 'background');
+            const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+            parsedLayers.forEach((raw, idx) => {
+              if (hasExistingBg && hasNonBg && raw.type === 'background') return;
+              const cloned = cloneLayerDeep(raw);
+              cloned.id = `psd-imp-${stamp}-${idx}`;
+              cloned.x = Math.round(cloned.x + offsetX);
+              cloned.y = Math.round(cloned.y + offsetY);
+              if (cloned.perspectiveCorners) {
+                cloned.perspectiveCorners = {
+                  nw: {
+                    x: cloned.perspectiveCorners.nw.x + offsetX,
+                    y: cloned.perspectiveCorners.nw.y + offsetY,
+                  },
+                  ne: {
+                    x: cloned.perspectiveCorners.ne.x + offsetX,
+                    y: cloned.perspectiveCorners.ne.y + offsetY,
+                  },
+                  se: {
+                    x: cloned.perspectiveCorners.se.x + offsetX,
+                    y: cloned.perspectiveCorners.se.y + offsetY,
+                  },
+                  sw: {
+                    x: cloned.perspectiveCorners.sw.x + offsetX,
+                    y: cloned.perspectiveCorners.sw.y + offsetY,
+                  },
+                };
+              }
+              if (cloned.clippedPhoto?.lockedRect) {
+                cloned.clippedPhoto.lockedRect = {
+                  ...cloned.clippedPhoto.lockedRect,
+                  x: Math.round(cloned.clippedPhoto.lockedRect.x + offsetX),
+                  y: Math.round(cloned.clippedPhoto.lockedRect.y + offsetY),
+                };
+              }
+              if (hasExistingBg && cloned.type === 'background') {
+                cloned.type = 'image';
+              }
+              allImported.push(cloned);
+            });
+          } catch (err) {
+            pushToast(
+              `Could not place PSD "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+              'error'
+            );
+          }
+        }
+
+        if (allImported.length > 0) {
+          mutateSheet(
+            (prev) => ({
+              ...prev,
+              layers: [...prev.layers, ...allImported],
+            }),
+            true
+          );
+          setSelectedLayerIds(allImported.map((l) => l.id));
+          setSelectedClipTarget('slot');
+          pushToast(
+            `Placed ${allImported.length} layer${allImported.length === 1 ? '' : 's'} into "${curSheet.title}".`,
+            'success'
+          );
+        }
+      } finally {
+        setIsPlacingPsdLayers(false);
+        setPendingCanvasPsdDrop(null);
+      }
+    },
+    [mutateSheet, pushToast]
+  );
+
+  // Photoshop 2025 style Multi-Layer Copy (Ctrl + C) — same & cross-document buffer
+  const handleCopySelectedLayers = useCallback(() => {
+    if (docsRef.current.length === 0 || selectedLayerIds.length === 0) return;
+    const selSet = new Set(selectedLayerIds);
+    const ordered = latestSheetRef.current.layers.filter(
+      (l) => selSet.has(l.id) && l.type !== 'background'
+    );
+    if (ordered.length === 0) {
+      pushToast('Background layer cannot be copied directly.', 'info');
+      return;
+    }
+    copiedLayersRef.current = {
+      layers: ordered.map(cloneLayerDeep),
+      sourceDocId: activeDocIdRef.current,
+      pasteCount: 0,
+    };
+    pushToast(
+      `Copied ${ordered.length} layer${ordered.length === 1 ? '' : 's'}`,
+      'info'
+    );
+  }, [pushToast, selectedLayerIds]);
+
+  // Photoshop 2025 style Multi-Layer Paste (Ctrl + V) — same & cross-document buffer
+  const handlePasteCopiedLayers = useCallback(() => {
+    const clip = copiedLayersRef.current;
+    if (!clip || clip.layers.length === 0 || docsRef.current.length === 0) return;
+
+    const targetSheet = latestSheetRef.current;
+    const isSameDoc = activeDocIdRef.current === clip.sourceDocId;
+    let dx = 0;
+    let dy = 0;
+
+    if (isSameDoc) {
+      clip.pasteCount += 1;
+      dx = 20 * clip.pasteCount;
+      dy = 20 * clip.pasteCount;
+    } else {
+      // Cross-document: preserve exact coordinates unless completely outside target canvas
+      let minX = Infinity,
+        minY = Infinity,
+        maxX = -Infinity,
+        maxY = -Infinity;
+      for (const l of clip.layers) {
+        if (l.x < minX) minX = l.x;
+        if (l.y < minY) minY = l.y;
+        if (l.x + l.width > maxX) maxX = l.x + l.width;
+        if (l.y + l.height > maxY) maxY = l.y + l.height;
+      }
+      const completelyOutside =
+        maxX <= 0 ||
+        maxY <= 0 ||
+        minX >= targetSheet.spec.workWidth ||
+        minY >= targetSheet.spec.workHeight;
+      if (completelyOutside && Number.isFinite(minX)) {
+        dx = Math.round(targetSheet.spec.workWidth / 2 - (minX + maxX) / 2);
+        dy = Math.round(targetSheet.spec.workHeight / 2 - (minY + maxY) / 2);
+      }
+    }
+
+    const existingNames = new Set(targetSheet.layers.map((l) => l.name));
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pasted: AlbumLayer[] = clip.layers.map((srcLayer, idx) => {
+      const cloned = cloneLayerDeep(srcLayer);
+      cloned.id = `paste-${stamp}-${idx}`;
+      if (isSameDoc && existingNames.has(cloned.name)) {
+        cloned.name = /\sCopy(\s\d+)?$/i.test(cloned.name)
+          ? cloned.name
+          : `${cloned.name} Copy`;
+      }
+      if (dx !== 0 || dy !== 0) {
+        cloned.x = Math.round(cloned.x + dx);
+        cloned.y = Math.round(cloned.y + dy);
+        if (cloned.perspectiveCorners) {
+          cloned.perspectiveCorners = {
+            nw: { x: cloned.perspectiveCorners.nw.x + dx, y: cloned.perspectiveCorners.nw.y + dy },
+            ne: { x: cloned.perspectiveCorners.ne.x + dx, y: cloned.perspectiveCorners.ne.y + dy },
+            se: { x: cloned.perspectiveCorners.se.x + dx, y: cloned.perspectiveCorners.se.y + dy },
+            sw: { x: cloned.perspectiveCorners.sw.x + dx, y: cloned.perspectiveCorners.sw.y + dy },
+          };
+        }
+        if (cloned.clippedPhoto?.lockedRect) {
+          cloned.clippedPhoto.lockedRect = {
+            ...cloned.clippedPhoto.lockedRect,
+            x: Math.round(cloned.clippedPhoto.lockedRect.x + dx),
+            y: Math.round(cloned.clippedPhoto.lockedRect.y + dy),
+          };
+        }
+      }
+      return cloned;
+    });
+
+    const selectedSet = new Set(selectedLayerIds);
+    mutateSheet((prev) => {
+      let insertIdx = prev.layers.length;
+      if (selectedSet.size > 0) {
+        let highest = -1;
+        prev.layers.forEach((l, i) => {
+          if (selectedSet.has(l.id)) highest = i;
+        });
+        if (highest >= 0) insertIdx = highest + 1;
+      }
+      const nextLayers = [...prev.layers];
+      nextLayers.splice(insertIdx, 0, ...pasted);
+      return { ...prev, layers: nextLayers };
+    }, true);
+
+    setSelectedLayerIds(pasted.map((l) => l.id));
+    setSelectedClipTarget('slot');
+    pushToast(
+      `Pasted ${pasted.length} layer${pasted.length === 1 ? '' : 's'}`,
+      'success'
+    );
+  }, [mutateSheet, pushToast, selectedLayerIds]);
+
+  // Drag & drop images (.jpg/.png/.webp/.avif) or .psd onto the top Document Tab Bar
+  // -> opens each file in a new active document tab at its exact original resolution & filename!
+  const handleDropFilesOnTabBar = useCallback(
+    async (files: File[]) => {
+      if (!files.length) return;
+      const psdFiles: File[] = [];
+      const imageFiles: File[] = [];
+      for (const f of files) {
+        const lower = f.name.toLowerCase();
+        if (lower.endsWith('.psd')) {
+          psdFiles.push(f);
+        } else if (/\.(jpe?g|png|webp|avif)$/i.test(lower) || f.type.startsWith('image/')) {
+          imageFiles.push(f);
+        }
+      }
+
+      const newSheets: AlbumSheet[] = [];
+
+      // Open PSD files at their exact native dimensions and preserve OS filePath for Ctrl+S
+      for (const file of psdFiles) {
+        try {
+          const tpl = await indexLocalPsdFile(file);
+          const nativeW = Math.max(1, Math.round(tpl.width || sheet.spec.workWidth));
+          const nativeH = Math.max(1, Math.round(tpl.height || sheet.spec.workHeight));
+          const nativeSpec: SheetSpec = {
+            id: `native-psd-${Date.now()}`,
+            label: `${nativeW}×${nativeH} px`,
+            widthInches: nativeW / 300,
+            heightInches: nativeH / 300,
+            dpi: 300,
+            workWidth: nativeW,
+            workHeight: nativeH,
+          };
+          const { layers: rawLayers, guides: psdGuides } = await loadPsdTemplateToLayers(
+            tpl,
+            nativeW,
+            nativeH
+          );
+          const electronFilePath = (file as File & { path?: string }).path;
+          newSheets.push({
+            id: `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: file.name,
+            templateId: tpl.id,
+            spec: nativeSpec,
+            layers: rawLayers,
+            guides: psdGuides,
+            filePath: electronFilePath || undefined,
+          });
+          setTemplates((prev) => dedupeByName([tpl, ...prev]));
+        } catch (err) {
+          pushToast(
+            `Could not open PSD "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
+      }
+
+      // Open Image files at exact original naturalWidth × naturalHeight without resizing
+      for (const file of imageFiles) {
+        try {
+          const objectUrl = URL.createObjectURL(file);
+          let natW = 0;
+          let natH = 0;
+          try {
+            const img = new Image();
+            await new Promise<void>((resolve, reject) => {
+              img.onload = () => resolve();
+              img.onerror = () => reject(new Error('Invalid image'));
+              img.src = objectUrl;
+            });
+            natW = img.naturalWidth;
+            natH = img.naturalHeight;
+          } catch {
+            const fast = await readDimensionsFastFromFile(file);
+            natW = fast.width;
+            natH = fast.height;
+          }
+          const safeW = Math.max(1, Math.round(natW || 1200));
+          const safeH = Math.max(1, Math.round(natH || 800));
+          const nativeSpec: SheetSpec = {
+            id: `native-img-${Date.now()}`,
+            label: `${safeW}×${safeH} px`,
+            widthInches: safeW / 300,
+            heightInches: safeH / 300,
+            dpi: 300,
+            workWidth: safeW,
+            workHeight: safeH,
+          };
+          const imageLayer: AlbumLayer = {
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name,
+            type: 'image',
+            x: 0,
+            y: 0,
+            width: safeW,
+            height: safeH,
+            ...DEFAULT_LAYER_STYLE,
+            imageSrc: objectUrl,
+            naturalWidth: safeW,
+            naturalHeight: safeH,
+            imageCrop: { scale: 1, panX: 0, panY: 0, fitMode: 'cover' },
+          };
+          newSheets.push({
+            id: `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: file.name,
+            spec: nativeSpec,
+            layers: [
+              createBaseBackgroundLayer(safeW, safeH, '#ffffff'),
+              imageLayer,
+            ],
+            guides: [],
+          });
+        } catch (err) {
+          pushToast(
+            `Could not open image "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
+      }
+
+      if (newSheets.length > 0) {
+        const lastDoc = newSheets[newSheets.length - 1];
+        setDocs((prev) => {
+          if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return newSheets;
+          return [...prev, ...newSheets];
+        });
+        setActiveDocId(lastDoc.id);
+        setHistoryPast([]);
+        setHistoryFuture([]);
+        historySnapshotRef.current = null;
+        setSelectedLayerIds([]);
+        setSelectedClipTarget('slot');
+        setCropEditLayerId(null);
+        setZoomMode('fit', lastDoc.id);
+        pushToast(
+          newSheets.length === 1
+            ? `Opened "${lastDoc.title}" (${lastDoc.spec.workWidth}×${lastDoc.spec.workHeight} px)`
+            : `Opened ${newSheets.length} files in new tabs`,
+          'success'
+        );
+      }
+    },
+    [pushToast, setZoomMode, sheet.spec.workHeight, sheet.spec.workWidth]
+  );
+
   // Drag & drop external Layout PSD files
   const handleDropLayoutFiles = useCallback(
     async (files: File[]) => {
@@ -6376,51 +6841,294 @@ export default function App() {
     [pushToast]
   );
 
+  // Helper to load a single asset category from a server/local directory path
+  const loadAssetsCategoryFromDir = useCallback(
+    async (category: AssetCategory, dirPath: string, replaceExisting = true, announce = false) => {
+      const clean = dirPath.trim();
+      if (!clean) return;
+      try {
+        const res = await fetch('/api/fs/scan-assets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dir: clean }),
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data?.items?.length) {
+          if (announce) pushToast(`No assets found in ${category} folder.`, 'info');
+          return;
+        }
+        const isMasks = category === 'masks';
+        const added: StudioAsset[] = await Promise.all(
+          (data.items as Array<{ name: string; url: string }>).map(async (item) => ({
+            id: `srv-auto-${category}-${item.name}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            name: item.name.replace(/\.[^.]+$/, ''),
+            category,
+            src: isMasks ? await normalizeMaskImageToAlpha(item.url) : item.url,
+            isLocal: true,
+            defaultBlendMode: category === 'overlays' ? 'screen' : 'normal',
+            defaultOpacity: category === 'overlays' ? 60 : 100,
+          }))
+        );
+        setAssets((prev) => {
+          const kept = replaceExisting
+            ? prev.filter((a) => !(a.isLocal && a.category === category))
+            : prev;
+          return [...added, ...kept];
+        });
+        if (announce) {
+          pushToast(`Loaded ${added.length} ${category} asset(s).`, 'success');
+        }
+      } catch {
+        if (announce) pushToast(`Could not load ${category} folder.`, 'error');
+      }
+    },
+    [pushToast]
+  );
+
+  // Clear ONLY the loaded local assets inside one specific category
+  const handleClearAssetsCategory = useCallback(
+    (category: AssetCategory) => {
+      setAssets((prev) => prev.filter((a) => !(a.isLocal && a.category === category)));
+      pushToast(`Cleared loaded ${category} folder.`, 'info');
+    },
+    [pushToast]
+  );
+
+  // Shared helper called on app startup AND immediately on Save Settings
+  const loadAllConfiguredDefaultPaths = useCallback(
+    (dp: StudioDefaultPaths, announce = false) => {
+      if (dp.psdTemplates?.trim()) {
+        loadServerPsdsDir(dp.psdTemplates.trim()).catch(() => {});
+      }
+      if (dp.layouts?.trim()) {
+        loadServerLayoutsDir(dp.layouts.trim()).catch(() => {});
+      }
+      if (dp.defaultImages?.trim()) {
+        loadServerPhotosDir(dp.defaultImages.trim(), true).catch(() => {});
+      }
+      const assetDirs: Array<[AssetCategory, string | undefined]> = [
+        ['masks', dp.masks],
+        ['backgrounds', dp.backgrounds],
+        ['stickers', dp.stickers],
+        ['overlays', dp.overlays],
+      ];
+      assetDirs.forEach(([category, dirPath]) => {
+        if (dirPath?.trim()) {
+          void loadAssetsCategoryFromDir(category, dirPath, true, announce);
+        }
+      });
+    },
+    [loadAssetsCategoryFromDir, loadServerLayoutsDir, loadServerPhotosDir, loadServerPsdsDir]
+  );
+
+  loadAllDefaultsRef.current = loadAllConfiguredDefaultPaths;
+
   // Auto-load saved Settings default folders immediately on app startup!
   useEffect(() => {
     if (autoLoadedDefaultsRef.current) return;
     autoLoadedDefaultsRef.current = true;
-    const dp = studioSettings.defaultPaths;
-    if (dp.psdTemplates?.trim()) {
-      loadServerPsdsDir(dp.psdTemplates.trim()).catch(() => {});
-    }
-    if (dp.layouts?.trim()) {
-      loadServerLayoutsDir(dp.layouts.trim()).catch(() => {});
-    }
-    const assetDirs: Array<[AssetCategory, string | undefined]> = [
-      ['masks', dp.masks],
-      ['backgrounds', dp.backgrounds],
-      ['stickers', dp.stickers],
-      ['overlays', dp.overlays],
-    ];
-    assetDirs.forEach(([category, dirPath]) => {
-      const clean = dirPath?.trim();
-      if (!clean) return;
-      fetch('/api/fs/scan-assets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dir: clean }),
-      })
-        .then((res) => (res.ok ? res.json() : null))
-        .then(async (data) => {
-          if (!data?.items?.length) return;
-          const isMasks = category === 'masks';
-          const added: StudioAsset[] = await Promise.all(
-            (data.items as Array<{ name: string; url: string }>).map(async (item) => ({
-              id: `srv-auto-${category}-${item.name}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              name: item.name.replace(/\.[^.]+$/, ''),
-              category,
-              src: isMasks ? await normalizeMaskImageToAlpha(item.url) : item.url,
-              isLocal: true,
-              defaultBlendMode: category === 'overlays' ? 'screen' : 'normal',
-              defaultOpacity: category === 'overlays' ? 60 : 100,
-            }))
-          );
-          setAssets((prev) => [...added, ...prev]);
-        })
-        .catch(() => {});
-    });
-  }, [loadServerLayoutsDir, loadServerPsdsDir, studioSettings.defaultPaths]);
+    loadAllConfiguredDefaultPaths(studioSettings.defaultPaths, false);
+  }, [loadAllConfiguredDefaultPaths, studioSettings.defaultPaths]);
+
+  // Open a specific Asset category folder (native Windows picker in Electron, modal fallback in web)
+  const handleOpenAssetsFolder = useCallback(
+    async (category: AssetCategory, persistToSettings = true) => {
+      autoAlbumSaveBgRef.current = persistToSettings;
+      try {
+        const picked = await apiPickFolder(
+          `Select ${category} Folder`,
+          `assets-${category}`,
+          studioSettings.defaultPaths[category] || undefined
+        );
+        if (picked.native) {
+          if (picked.path) {
+            await loadAssetsCategoryFromDir(category, picked.path, true, true);
+            if (persistToSettings) {
+              setStudioSettings((prev) => {
+                const next: StudioSettings = {
+                  ...prev,
+                  defaultPaths: { ...prev.defaultPaths, [category]: picked.path! },
+                };
+                try {
+                  localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
+                } catch {
+                  // ignore
+                }
+                return next;
+              });
+            }
+          }
+          return;
+        }
+      } catch {
+        // Fallback to built-in folder browser modal
+      }
+      setFolderModal({
+        open: true,
+        mode: 'assets',
+        title: `Select Local ${category} Folder`,
+        assetCategory: category,
+      });
+    },
+    [loadAssetsCategoryFromDir, studioSettings.defaultPaths]
+  );
+
+  // Add generated Auto Album sheets directly into workspace document tabs
+  const handleGeneratedAutoSheets = useCallback(
+    (generatedSheets: AlbumSheet[], usedIds: string[], savedDir?: string | null) => {
+      if (generatedSheets.length === 0) return;
+      setDocs((prev) => {
+        if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return generatedSheets;
+        return [...prev, ...generatedSheets];
+      });
+      setActiveDocId(generatedSheets[0].id);
+      setHistoryPast([]);
+      setHistoryFuture([]);
+      historySnapshotRef.current = null;
+      setSelectedLayerIds([]);
+      setSelectedClipTarget('slot');
+      setCropEditLayerId(null);
+      setZoomMode('fit', generatedSheets[0].id);
+      setShowHome(false);
+      if (usedIds.length > 0) {
+        setManualUsedIds((prev) => {
+          const next = new Set(prev);
+          usedIds.forEach((id) => next.add(id));
+          return next;
+        });
+        setManualUnusedIds((prev) => {
+          const next = new Set(prev);
+          usedIds.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
+      const savedSuffix = savedDir ? ` Saved PSDs + 250 DPI Jpgs to: ${savedDir}` : '';
+      pushToast(
+        `Generated ${generatedSheets.length} album sheet(s) from your plan!${savedSuffix}`,
+        'success'
+      );
+    },
+    [pushToast, setZoomMode]
+  );
+
+  // Batch Clip (like Rapid Album.jsx): pair N selected layers with N selected photos in order
+  const handleBatchClipSelectedPhotos = useCallback(
+    (photoIds: string[]) => {
+      const uniqueIds = Array.from(new Set(photoIds));
+      if (uniqueIds.length === 0) return;
+
+      // Single photo with no layer selected falls back cleanly to standard double-click clip
+      if (uniqueIds.length === 1 && selectedLayerIds.length === 0) {
+        handleDoubleClickPhoto(uniqueIds[0]);
+        return;
+      }
+
+      if (selectedLayerIds.length === 0) {
+        pushToast('Select target layer(s) in the Layers panel first.', 'warning');
+        return;
+      }
+
+      const targetLayers = sheet.layers.filter(
+        (l) => selectedLayerIds.includes(l.id) && l.type !== 'background'
+      );
+
+      if (targetLayers.length !== uniqueIds.length) {
+        pushToast('Select equal number of layers and images to clip', 'warning');
+        return;
+      }
+
+      const chosenPhotos = uniqueIds
+        .map((id) => photosById.get(id))
+        .filter((p): p is PhotoItem => Boolean(p));
+
+      if (chosenPhotos.length !== targetLayers.length) {
+        pushToast('Some selected images are no longer available.', 'warning');
+        return;
+      }
+
+      // Preserve user layer selection order when matching 1st->1st, 2nd->2nd, ...
+      const orderedTargets = selectedLayerIds
+        .map((id) => targetLayers.find((l) => l.id === id))
+        .filter((l): l is AlbumLayer => Boolean(l));
+
+      mutateSheet((prev) => {
+        const nextLayers = [...prev.layers];
+        const createdIds: string[] = [];
+
+        for (let i = 0; i < orderedTargets.length; i++) {
+          const targetMeta = orderedTargets[i];
+          const photo = chosenPhotos[i];
+          const tIdx = nextLayers.findIndex((l) => l.id === targetMeta.id);
+          if (tIdx === -1) continue;
+          const base = nextLayers[tIdx];
+
+          // Compute Aspect-Fill / Cover rect centered inside target layer bounds
+          const pw = Math.max(1, photo.width || 1200);
+          const ph = Math.max(1, photo.height || 800);
+          const tw = Math.max(1, base.width);
+          const th = Math.max(1, base.height);
+          const coverScale = Math.max(tw / pw, th / ph);
+          const fitW = Math.round(pw * coverScale);
+          const fitH = Math.round(ph * coverScale);
+          const fitX = Math.round(base.x + (tw - fitW) / 2);
+          const fitY = Math.round(base.y + (th - fitH) / 2);
+
+          const clipLayer: AlbumLayer = {
+            id: `img-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+            name: photo.name,
+            type: 'image',
+            x: fitX,
+            y: fitY,
+            width: fitW,
+            height: fitH,
+            ...DEFAULT_LAYER_STYLE,
+            rotation: base.rotation || 0,
+            isClippingMask: true,
+            imageSrc: photo.src,
+            sourcePhotoId: photo.id,
+            naturalWidth: pw,
+            naturalHeight: ph,
+            isSmartObject: clipAsSmartObject,
+            imageCrop: { scale: 1, panX: 0, panY: 0, fitMode: 'cover' },
+            ...(base.psdGroupPath ? { psdGroupPath: [...base.psdGroupPath] } : {}),
+          };
+
+          // Place immediately above target layer (non-destructive, unlinked!)
+          nextLayers.splice(tIdx + 1, 0, clipLayer);
+          createdIds.push(clipLayer.id);
+        }
+
+        if (createdIds.length > 0) {
+          setSelectedLayerIds(createdIds);
+          setSelectedClipTarget('slot');
+        }
+        return { ...prev, layers: nextLayers };
+      }, true);
+
+      // Auto-mark all clipped images as USED
+      setManualUsedIds((prev) => {
+        const next = new Set(prev);
+        chosenPhotos.forEach((p) => next.add(p.id));
+        return next;
+      });
+      setManualUnusedIds((prev) => {
+        const next = new Set(prev);
+        chosenPhotos.forEach((p) => next.delete(p.id));
+        return next;
+      });
+      pushToast(`Clipped ${chosenPhotos.length} image(s) into selected layer(s).`, 'success');
+    },
+    [
+      clipAsSmartObject,
+      handleDoubleClickPhoto,
+      mutateSheet,
+      photosById,
+      pushToast,
+      selectedLayerIds,
+      sheet.layers,
+    ]
+  );
 
   const handleOpenPhotosFolder = useCallback(async () => {
     try {
@@ -6672,6 +7380,21 @@ export default function App() {
           if (!resp.ok) {
             throw new Error(data.error || 'Could not save PSD to folder');
           }
+          const savedPath = data.filePath || `${trimmedDir}\\${data.filename || `${safeBase}.psd`}`;
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === sheet.id
+                ? { ...d, filePath: savedPath, savedAt: Date.now(), isDirty: false }
+                : d
+            )
+          );
+          void appendWorkRecord({
+            sheet,
+            loadedFolderName: photoFolderName,
+            action: 'export-psd',
+            savedSheetName: data.filename || `${safeBase}.psd`,
+            filePath: savedPath,
+          });
           setExportModalOpen(false);
           pushToast(`Saved "${data.filename || `${safeBase}.psd`}" to ${trimmedDir}`, 'success');
         } else {
@@ -6682,6 +7405,17 @@ export default function App() {
           a.download = `${safeBase}.psd`;
           a.click();
           setTimeout(() => URL.revokeObjectURL(url), 4000);
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === sheet.id ? { ...d, savedAt: Date.now(), isDirty: false } : d
+            )
+          );
+          void appendWorkRecord({
+            sheet,
+            loadedFolderName: photoFolderName,
+            action: 'export-psd',
+            savedSheetName: `${safeBase}.psd`,
+          });
           setExportModalOpen(false);
           pushToast(`Downloaded "${safeBase}.psd"`, 'success');
         }
@@ -6694,13 +7428,109 @@ export default function App() {
         setIsExporting(null);
       }
     },
-    [pushToast, sheet]
+    [photoFolderName, pushToast, sheet]
+  );
+
+  // Real Photoshop Ctrl+S (silent overwrite when filePath exists) & Ctrl+Shift+S (Save As dialog)
+  const handleSaveActivePsd = useCallback(
+    async (saveAs: boolean, targetDocId?: string): Promise<boolean> => {
+      const lookupId = targetDocId || activeDocIdRef.current;
+      const activeDoc = docsRef.current.find((d) => d.id === lookupId);
+      if (!activeDoc) return false;
+      const safeBase = activeDoc.title.replace(/(\.psd)+$/i, '').trim() || 'spread';
+
+      setIsExporting('psd');
+      try {
+        const buffer = await buildSheetPsdBuffer(activeDoc);
+        let targetPath = !saveAs ? activeDoc.filePath : undefined;
+
+        if (!targetPath && window.rapidElectron?.saveFileDialog) {
+          const lastDir = activeDoc.filePath
+            ? activeDoc.filePath.replace(/[\\/][^\\/]+$/, '')
+            : exportDir || undefined;
+          const picked = await apiSavePsdDialog(safeBase, lastDir);
+          if (!picked.path) {
+            return false;
+          }
+          targetPath = picked.path;
+        }
+
+        if (targetPath && window.rapidElectron?.writeFile) {
+          const res = await apiWritePsdFile(targetPath, buffer);
+          if (!res.ok) {
+            throw new Error(res.error || 'Could not write PSD file to disk');
+          }
+          const finalPath = res.filePath || targetPath;
+          const finalName = finalPath.split(/[\\/]/).pop() || `${safeBase}.psd`;
+          const finalTitle = finalName.replace(/\.psd$/i, '') || safeBase;
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === activeDoc.id
+                ? {
+                    ...d,
+                    title: finalTitle,
+                    filePath: finalPath,
+                    savedAt: Date.now(),
+                    isDirty: false,
+                  }
+                : d
+            )
+          );
+          void appendWorkRecord({
+            sheet: activeDoc,
+            loadedFolderName: photoFolderName,
+            action: saveAs ? 'save-as' : 'save',
+            savedSheetName: finalName,
+            filePath: finalPath,
+          });
+          pushToast(`Saved "${finalName}"`, 'success');
+          return true;
+        } else {
+          // Web preview fallback: download PSD directly & clear unsaved *
+          const blob = new Blob([buffer], { type: 'application/octet-stream' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${safeBase}.psd`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 4000);
+          setDocs((prev) =>
+            prev.map((d) =>
+              d.id === activeDoc.id ? { ...d, savedAt: Date.now(), isDirty: false } : d
+            )
+          );
+          void appendWorkRecord({
+            sheet: activeDoc,
+            loadedFolderName: photoFolderName,
+            action: saveAs ? 'save-as' : 'save',
+            savedSheetName: `${safeBase}.psd`,
+          });
+          pushToast(`Saved "${safeBase}.psd"`, 'success');
+          return true;
+        }
+      } catch (err) {
+        pushToast(
+          `Save failed: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+        return false;
+      } finally {
+        setIsExporting(null);
+      }
+    },
+    [exportDir, photoFolderName, pushToast]
   );
 
   const handleExportJpg = useCallback(async () => {
     setIsExporting('jpg');
     try {
       await exportSheetToJpg(sheet);
+      void appendWorkRecord({
+        sheet,
+        loadedFolderName: photoFolderName,
+        action: 'export-jpg',
+        savedSheetName: `${sheet.title.replace(/\.psd$/i, '')}.jpg`,
+      });
       pushToast(
         `Exported ${sheet.spec.widthInches}×${sheet.spec.heightInches} in @ ${sheet.spec.dpi} DPI .JPG`,
         'success'
@@ -6713,11 +7543,12 @@ export default function App() {
     } finally {
       setIsExporting(null);
     }
-  }, [pushToast, sheet]);
+  }, [photoFolderName, pushToast, sheet]);
 
   // ALL Photoshop Keyboard Shortcuts!
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (showSplashRef.current || showHomeRef.current) return;
       const target = e.target as HTMLElement | null;
       const isInput =
         target &&
@@ -6771,13 +7602,30 @@ export default function App() {
         return;
       }
 
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'w') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeDocIdRef.current && docsRef.current.length > 0) {
+          handleCloseDoc(activeDocIdRef.current);
+        }
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && key === 's') {
+        e.preventDefault();
+        void handleSaveActivePsd(true);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 's') {
+        e.preventDefault();
         const activeDoc = docsRef.current.find((d) => d.id === activeDocIdRef.current);
         if (activeDoc?.smartObjectSource) {
-          e.preventDefault();
           void handleSaveSmartObject(activeDoc.id);
           return;
         }
+        void handleSaveActivePsd(false);
+        return;
       }
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'd') {
@@ -6816,6 +7664,22 @@ export default function App() {
         e.preventDefault();
         handleEnterFreeTransform();
         return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'c') {
+        if (!isInput) {
+          e.preventDefault();
+          handleCopySelectedLayers();
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'v') {
+        if (!isInput) {
+          e.preventDefault();
+          handlePasteCopiedLayers();
+          return;
+        }
       }
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === 'j') {
@@ -7201,12 +8065,350 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCommitTransform, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handleRedo, handleResetColors, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, handleUpdateLayer, mutateSheet, selectedClipTarget, selectedLayerIds, selectionPath, tool]);
+  }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCloseDoc, handleCommitTransform, handleCopySelectedLayers, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handlePasteCopiedLayers, handleRedo, handleResetColors, handleSaveActivePsd, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, handleUpdateLayer, mutateSheet, selectedClipTarget, selectedLayerIds, selectionPath, tool]);
+
+  // Detachable Full Images Window ("Split THIS") with live bidirectional sync
+  const handleSplitImagesWindow = useCallback(async () => {
+    if (window.rapidElectron?.openSplitImagesWindow) {
+      await window.rapidElectron.openSplitImagesWindow();
+      setIsImagesDetached(true);
+      return;
+    }
+    pushToast('Detachable Images window works in the desktop (.exe) app.', 'info');
+  }, [pushToast]);
+
+  const handleDockImagesWindow = useCallback(async () => {
+    if (window.rapidElectron?.closeSplitImagesWindow) {
+      await window.rapidElectron.closeSplitImagesWindow();
+    }
+    setIsImagesDetached(false);
+  }, []);
+
+  const buildSplitPayload = useCallback((): SplitImagesPayload => {
+    const tc = resolveActiveThemeColors(studioSettings);
+    return {
+      photos: photos.map((p) => ({
+        id: p.id,
+        name: p.name,
+        src: p.src,
+        thumbnailSrc: p.thumbnailSrc,
+        width: p.width,
+        height: p.height,
+        isPortrait: p.isPortrait,
+        isHighlight: p.isHighlight,
+        size: p.size,
+        lastModified: p.lastModified,
+      })),
+      selectedPhotoIds: Array.from(selectedPhotoIds),
+      usedPhotoIds: Array.from(usedPhotoIds),
+      photoFolderName,
+      clipAsSmartObject,
+      isMoving,
+      thumbSize,
+      selectedLayerCount: selectedLayerIds.length,
+      themeVars: {
+        '--t-bg': tc.bg,
+        '--t-panel': tc.panel,
+        '--t-panel-alt': tc.panelAlt,
+        '--t-panel-elevated': tc.panelElevated,
+        '--t-canvas-bg': tc.canvasBg,
+        '--t-border': tc.border,
+        '--t-text': tc.text,
+        '--t-text-muted': tc.textMuted,
+        '--t-accent': tc.accent,
+        '--t-dot': tc.dot,
+      },
+    };
+  }, [
+    clipAsSmartObject,
+    isMoving,
+    photoFolderName,
+    photos,
+    selectedLayerIds.length,
+    selectedPhotoIds,
+    studioSettings,
+    thumbSize,
+    usedPhotoIds,
+  ]);
+
+  const splitChannelRef = useRef<BroadcastChannel | null>(null);
+  const splitPayloadRef = useRef<SplitImagesPayload | null>(null);
+  splitPayloadRef.current = buildSplitPayload();
+
+  // Push live state updates to the detached Images window whenever anything changes
+  useEffect(() => {
+    const payload = splitPayloadRef.current;
+    if (!payload) return;
+    if (isImagesDetached && window.rapidElectron?.sendSplitImagesState) {
+      window.rapidElectron.sendSplitImagesState(payload);
+    }
+    try {
+      if (isImagesDetached && splitChannelRef.current) {
+        splitChannelRef.current.postMessage({ type: 'state', payload });
+      }
+    } catch {
+      // ignore BroadcastChannel clone errors
+    }
+  }, [
+    clipAsSmartObject,
+    isImagesDetached,
+    isMoving,
+    photoFolderName,
+    photos,
+    selectedLayerIds.length,
+    selectedPhotoIds,
+    studioSettings,
+    thumbSize,
+    usedPhotoIds,
+  ]);
+
+  // Listen for actions from the detached Images window + auto re-dock on close
+  useEffect(() => {
+    const handleAction = (raw: unknown) => {
+      const action = raw as SplitImagesAction | null;
+      if (!action || typeof action !== 'object') return;
+      switch (action.type) {
+        case 'request-state': {
+          const payload = splitPayloadRef.current;
+          if (!payload) return;
+          if (window.rapidElectron?.sendSplitImagesState) {
+            window.rapidElectron.sendSplitImagesState(payload);
+          }
+          try {
+            splitChannelRef.current?.postMessage({ type: 'state', payload });
+          } catch {
+            // ignore
+          }
+          break;
+        }
+        case 'open-folder':
+          void handleOpenPhotosFolder();
+          break;
+        case 'select':
+          handleSelectPhoto(action.id, action.mode);
+          break;
+        case 'double-click':
+          handleDoubleClickPhoto(action.id);
+          break;
+        case 'batch-clip':
+          handleBatchClipSelectedPhotos(action.ids);
+          break;
+        case 'mark-used':
+          handleMarkPhotosUsed(action.ids, action.used);
+          break;
+        case 'move-used':
+          void handleMoveUsedToFolder();
+          break;
+        case 'move-not-used':
+          void handleMoveSelectedToNotUsed();
+          break;
+        case 'select-unused':
+          setSelectedPhotoIds(
+            new Set(photos.filter((p) => !usedPhotoIds.has(p.id)).map((p) => p.id))
+          );
+          break;
+        case 'clear-selection':
+          setSelectedPhotoIds(new Set());
+          break;
+        case 'toggle-smart':
+          setClipAsSmartObject(action.val);
+          break;
+        case 'thumb-size':
+          setThumbSize(action.size);
+          break;
+        default:
+          break;
+      }
+    };
+
+    const unsubAction = window.rapidElectron?.onSplitImagesAction?.(handleAction);
+    const unsubClosed = window.rapidElectron?.onSplitImagesClosed?.(() => {
+      setIsImagesDetached(false);
+    });
+
+    let bc: BroadcastChannel | null = null;
+    try {
+      bc = new BroadcastChannel('rapid-split-images');
+      splitChannelRef.current = bc;
+      bc.onmessage = (ev) => {
+        if (ev.data?.type === 'action') handleAction(ev.data.action);
+      };
+    } catch {
+      splitChannelRef.current = null;
+    }
+
+    return () => {
+      unsubAction?.();
+      unsubClosed?.();
+      try {
+        bc?.close();
+      } catch {
+        // ignore
+      }
+      splitChannelRef.current = null;
+    };
+  }, [
+    handleBatchClipSelectedPhotos,
+    handleDoubleClickPhoto,
+    handleMarkPhotosUsed,
+    handleMoveSelectedToNotUsed,
+    handleMoveUsedToFolder,
+    handleOpenPhotosFolder,
+    handleSelectPhoto,
+    photos,
+    usedPhotoIds,
+  ]);
+
+  // Real Photoshop Full-App Close Guard (Electron window X, Alt+F4, File -> Exit, beforeunload)
+  const cancelAppExit = useCallback(() => {
+    setIsAppExitFlow(false);
+    setExitQueue([]);
+    setClosePromptDocId(null);
+  }, []);
+
+  const advanceExitAfterDoc = useCallback((handledDocId: string) => {
+    setDocs((prev) =>
+      prev.map((d) => (d.id === handledDocId ? { ...d, isDirty: false } : d))
+    );
+    const remaining = exitQueueRef.current.filter((id) => {
+      if (id === handledDocId) return false;
+      const doc = docsRef.current.find((d) => d.id === id);
+      return Boolean(doc && doc.isDirty);
+    });
+    setExitQueue(remaining);
+    if (remaining.length > 0) {
+      setShowHome(false);
+      setActiveDocId(remaining[0]);
+      setClosePromptDocId(remaining[0]);
+    } else {
+      setIsAppExitFlow(false);
+      setClosePromptDocId(null);
+      if (window.rapidElectron?.confirmExit) {
+        window.rapidElectron.confirmExit();
+      } else {
+        pushToast('All sheets handled. You can now close the browser tab.', 'success');
+      }
+    }
+  }, [pushToast]);
+
+  const handleRequestExitApp = useCallback(() => {
+    const dirtyIds = docsRef.current.filter((d) => d.isDirty).map((d) => d.id);
+    if (dirtyIds.length === 0) {
+      if (window.rapidElectron?.confirmExit) {
+        window.rapidElectron.confirmExit();
+      } else {
+        pushToast('No unsaved changes. You can close this browser tab safely.', 'info');
+      }
+      return;
+    }
+    setShowHome(false);
+    setIsAppExitFlow(true);
+    setExitQueue(dirtyIds);
+    setActiveDocId(dirtyIds[0]);
+    setClosePromptDocId(dirtyIds[0]);
+  }, [pushToast]);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (docsRef.current.some((d) => d.isDirty)) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    const unsubClose = window.rapidElectron?.onCloseRequested?.(() => {
+      handleRequestExitApp();
+    });
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      unsubClose?.();
+    };
+  }, [handleRequestExitApp]);
 
   const contextLayer = sheet.layers.find((l) => l.id === contextMenu.layerId) || null;
   const stackedLayers = contextMenu.stackedLayerIds
     .map((id) => sheet.layers.find((l) => l.id === id))
     .filter(Boolean) as AlbumLayer[];
+
+  if (showSplash) {
+    return (
+      <SplashScreen
+        open={true}
+        themeColors={activeThemeColors}
+        onComplete={() => setShowSplash(false)}
+      />
+    );
+  }
+
+  if (showHome) {
+    return (
+      <>
+        <HomeScreen
+          themeColors={activeThemeColors}
+          onOpenWorkshop={() => setShowHome(false)}
+          onDropFilesOnWorkshop={(files) => {
+            setShowHome(false);
+            void handleDropFilesOnTabBar(files);
+          }}
+          onOpenAutoAlbum={() => setAutoAlbumOpen(true)}
+          onOpenPdfConverter={() => setPdfConverterOpen(true)}
+        />
+        <AutoAlbumModal
+          open={autoAlbumOpen}
+          photos={photos}
+          photoFolderName={photoFolderName}
+          loadedLayouts={layouts}
+          backgroundAssets={assets.filter((a) => a.category === 'backgrounds')}
+          hasSettingsBgPath={Boolean(studioSettings.defaultPaths.backgrounds?.trim())}
+          clipAsSmartObject={clipAsSmartObject}
+          onLoadPhotosFolder={() => void handleOpenPhotosFolder()}
+          onLoadBackgroundsFolder={(saveToSettings) =>
+            void handleOpenAssetsFolder('backgrounds', saveToSettings)
+          }
+          onGeneratedSheets={handleGeneratedAutoSheets}
+          onClose={() => setAutoAlbumOpen(false)}
+        />
+        <PdfConverterModal
+          open={pdfConverterOpen}
+          onClose={() => setPdfConverterOpen(false)}
+        />
+        <FolderBrowserModal
+          open={folderModal.open}
+          title={folderModal.title}
+          mode={folderModal.mode === 'layouts' ? 'psds' : folderModal.mode}
+          onClose={() => setFolderModal((prev) => ({ ...prev, open: false }))}
+          onSelectPath={async (dirPath) => {
+            if (folderModal.mode === 'photos') {
+              await loadServerPhotosDir(dirPath, true);
+            } else if (folderModal.mode === 'psds') {
+              await loadServerPsdsDir(dirPath);
+            } else if (folderModal.mode === 'layouts') {
+              await loadServerLayoutsDir(dirPath);
+            } else if (folderModal.mode === 'assets' && folderModal.assetCategory) {
+              await loadAssetsCategoryFromDir(folderModal.assetCategory, dirPath, true, true);
+              if (autoAlbumSaveBgRef.current) {
+                setStudioSettings((prev) => {
+                  const next: StudioSettings = {
+                    ...prev,
+                    defaultPaths: {
+                      ...prev.defaultPaths,
+                      [folderModal.assetCategory!]: dirPath,
+                    },
+                  };
+                  try {
+                    localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
+                  } catch {
+                    // ignore
+                  }
+                  return next;
+                });
+              }
+            }
+          }}
+        />
+      </>
+    );
+  }
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0D0D0F] text-[#E4E4E7]">
@@ -7324,6 +8526,16 @@ export default function App() {
         }}
         onShuffleRefit={handleShuffleRefit}
         onAddText={handleAddTextLayer}
+        onSavePsd={() => {
+          const activeDoc = docsRef.current.find((d) => d.id === activeDocIdRef.current);
+          if (activeDoc?.smartObjectSource) {
+            void handleSaveSmartObject(activeDoc.id);
+          } else {
+            void handleSaveActivePsd(false);
+          }
+        }}
+        onSaveAsPsd={() => void handleSaveActivePsd(true)}
+        hasActiveDoc={docs.length > 0}
         onExportPsd={handleExportPsd}
         onExportJpg={handleExportJpg}
         autoSelect={autoSelect}
@@ -7333,6 +8545,9 @@ export default function App() {
         wandOptions={wandOptions}
         onChangeWandOptions={(patch) => setWandOptions((prev) => ({ ...prev, ...patch }))}
         onSelectSubject={() => void handleSelectSubject()}
+        onOpenSearchRecords={() => setWorkRecordsOpen(true)}
+        onOpenAutoAlbum={() => setAutoAlbumOpen(true)}
+        onRequestExitApp={handleRequestExitApp}
         shapeOptions={shapeOptions}
         onChangeShapeOptions={(patch) => setShapeOptions((prev) => ({ ...prev, ...patch }))}
       />
@@ -7384,6 +8599,9 @@ export default function App() {
                   title: d.title,
                   isEmpty: isUntouchedBlankSheet(d),
                   isSmartObject: Boolean(d.smartObjectSource),
+                  filePath: d.filePath,
+                  savedAt: d.savedAt,
+                  isDirty: Boolean(d.isDirty),
                 }))}
                 activeDocId={sheet.id}
                 hasPsdContent={
@@ -7447,6 +8665,8 @@ export default function App() {
                   void handleApplyAsset(asset, x, y, targetId)
                 }
                 onDropExternalPsd={(files) => void handleDropExternalPsd(files, true)}
+                onDropPsdOnActiveCanvas={(files) => setPendingCanvasPsdDrop(files)}
+                onDropFilesOnTabBar={(files) => void handleDropFilesOnTabBar(files)}
                 onOpenPsdFolder={handleOpenPsdFolder}
                 onOpenPhotosFolder={handleOpenPhotosFolder}
                 onZoomStep={(delta) => {
@@ -7558,44 +8778,6 @@ export default function App() {
                 }}
               />
 
-              {/* Clean Empty Photoshop 2025 Start Workspace when 0 sheets are open */}
-              {docs.length === 0 && (
-                <div className="absolute inset-0 z-20 bg-[#181818] flex flex-col items-center justify-center p-6 select-none">
-                  <div className="max-w-md w-full rounded-lg border border-white/10 bg-[#252526] p-7 text-center shadow-2xl space-y-5">
-                    <div className="space-y-1.5">
-                      <h2 className="text-base font-semibold text-white tracking-tight">
-                        RapidAlbum Studio
-                      </h2>
-                      <p className="text-xs text-zinc-400">
-                        Create a new 36×12 album spread or open a PSD template folder to begin.
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSheetModalMode('new');
-                          setSheetSizeOpen(true);
-                        }}
-                        className="px-4 py-2 rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] text-xs font-semibold transition-colors"
-                      >
-                        New Sheet (Ctrl+N)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleOpenPsdFolder}
-                        className="px-4 py-2 rounded bg-[#2D2D30] hover:bg-white/15 border border-white/15 text-zinc-100 text-xs font-medium transition-colors"
-                      >
-                        Open File / Folder
-                      </button>
-                    </div>
-                    <div className="text-[10.5px] text-zinc-500">
-                      Press <span className="font-mono-tabular text-zinc-300">Tab</span> anytime to toggle clean fullscreen workspace
-                    </div>
-                  </div>
-                </div>
-              )}
-
               {/* Subtle Toasts */}
               {toasts.length > 0 && (
                 <div className="pointer-events-none absolute bottom-4 left-4 flex flex-col gap-2 z-40">
@@ -7676,14 +8858,14 @@ export default function App() {
             onClearSelection={() => setSelectedPhotoIds(new Set())}
             onMoveUsedToFolder={handleMoveUsedToFolder}
             onMoveSelectedToNotUsed={handleMoveSelectedToNotUsed}
-            onOpenAssetsFolder={(category) =>
-              setFolderModal({
-                open: true,
-                mode: 'assets',
-                title: `Select Local ${category} Folder`,
-                assetCategory: category,
-              })
-            }
+            onOpenAssetsFolder={(category) => void handleOpenAssetsFolder(category)}
+            onClearAssetsCategory={handleClearAssetsCategory}
+            onBatchClipSelectedPhotos={handleBatchClipSelectedPhotos}
+            isImagesDetached={isImagesDetached}
+            onSplitImagesWindow={() => void handleSplitImagesWindow()}
+            onDockImagesWindow={() => void handleDockImagesWindow()}
+            thumbSize={thumbSize}
+            onChangeThumbSize={setThumbSize}
             selectedLayerCount={selectedLayerIds.length}
             onApplyAsset={(asset) => void handleApplyAsset(asset)}
             onBuilderCreateLayout={handleBuilderCreateLayout}
@@ -8332,15 +9514,13 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
       />
 
-      {/* 10-Second Theme-Adaptive Startup Splash Screen */}
-      <SplashScreen
-        open={showSplash}
-        themeColors={activeThemeColors}
-        themeLabel={activeThemeLabel}
-        onComplete={() => setShowSplash(false)}
+      {/* Automatic JSON Work Records Search Modal (Image -> Search Records) */}
+      <WorkRecordsModal
+        open={workRecordsOpen}
+        onClose={() => setWorkRecordsOpen(false)}
       />
 
-      {/* Ctrl+Alt+I Sheet Size & DPI / Ctrl+N New Empty PSD Dialog */}
+      {/* Ctrl+Alt+I Sheet Size & DPI / Ctrl+N New Sheet Dialog */}
       <SheetSizeModal
         open={sheetSizeOpen}
         mode={sheetModalMode}
@@ -8473,6 +9653,23 @@ export default function App() {
                 }))
               );
               setAssets((prev) => [...added, ...prev]);
+              if (autoAlbumSaveBgRef.current && folderModal.assetCategory === 'backgrounds') {
+                setStudioSettings((prev) => {
+                  const next: StudioSettings = {
+                    ...prev,
+                    defaultPaths: {
+                      ...prev.defaultPaths,
+                      backgrounds: dirPath,
+                    },
+                  };
+                  try {
+                    localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
+                  } catch {
+                    // ignore
+                  }
+                  return next;
+                });
+              }
               pushToast(`Loaded ${added.length} local assets.`, 'success');
             } catch {
               pushToast('Could not load local assets folder.', 'error');
@@ -8480,6 +9677,145 @@ export default function App() {
           }
         }}
       />
+
+      <AutoAlbumModal
+        open={autoAlbumOpen}
+        photos={photos}
+        photoFolderName={photoFolderName}
+        loadedLayouts={layouts}
+        backgroundAssets={assets.filter((a) => a.category === 'backgrounds')}
+        hasSettingsBgPath={Boolean(studioSettings.defaultPaths.backgrounds?.trim())}
+        clipAsSmartObject={clipAsSmartObject}
+        onLoadPhotosFolder={() => void handleOpenPhotosFolder()}
+        onLoadBackgroundsFolder={(saveToSettings) =>
+          void handleOpenAssetsFolder('backgrounds', saveToSettings)
+        }
+        onGeneratedSheets={handleGeneratedAutoSheets}
+        onClose={() => setAutoAlbumOpen(false)}
+      />
+
+      <PdfConverterModal
+        open={pdfConverterOpen}
+        onClose={() => setPdfConverterOpen(false)}
+      />
+
+      {/* Active Canvas PSD Drop Confirmation Modal (OK / NOT) */}
+      {pendingCanvasPsdDrop && pendingCanvasPsdDrop.length > 0 && (
+        <div className="fixed inset-0 z-[960] flex items-center justify-center bg-black/65 backdrop-blur-[2px] p-4">
+          <div className="w-full max-w-md rounded-lg bg-[#1c1c21] border border-white/15 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-white/10">
+              <h3 className="text-[14px] font-semibold text-white leading-snug">
+                Place PSD as layers into current sheet? (This PSD will be converted into layers inside the active document)
+              </h3>
+              <p className="mt-1.5 text-[12px] text-zinc-400 truncate">
+                {pendingCanvasPsdDrop.length === 1
+                  ? pendingCanvasPsdDrop[0].name
+                  : `${pendingCanvasPsdDrop.length} PSD files`}
+              </p>
+            </div>
+            <div className="px-5 py-3.5 bg-[#151519] flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={isPlacingPsdLayers}
+                onClick={() => setPendingCanvasPsdDrop(null)}
+                className="px-4 py-1.5 text-[12px] font-medium rounded border border-white/15 text-zinc-200 hover:bg-white/10 disabled:opacity-50 transition-colors"
+              >
+                NOT
+              </button>
+              <button
+                type="button"
+                disabled={isPlacingPsdLayers}
+                onClick={() => void handlePlacePsdFilesAsLayers(pendingCanvasPsdDrop)}
+                className="px-5 py-1.5 text-[12px] font-semibold rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] disabled:opacity-50 transition-colors"
+              >
+                {isPlacingPsdLayers ? 'Placing…' : 'OK'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unsaved Sheet Close Guard Modal (X button, Ctrl+W, & Full-App Exit) */}
+      {closePromptDocId && (() => {
+        const closingDoc = docs.find((d) => d.id === closePromptDocId);
+        if (!closingDoc) return null;
+        return (
+          <div className="fixed inset-0 z-[950] flex items-center justify-center bg-black/65 backdrop-blur-[2px] p-4">
+            <div className="w-full max-w-md rounded-lg bg-[#1c1c21] border border-white/15 shadow-2xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-white/10">
+                <h3 className="text-[14px] font-semibold text-white">
+                  {isAppExitFlow
+                    ? `Save changes to "${closingDoc.title}" before closing RapidAlbum Studio?`
+                    : `Save changes to "${closingDoc.title}" before closing?`}
+                </h3>
+                <p className="mt-1.5 text-[12px] text-zinc-400">
+                  {isAppExitFlow
+                    ? `Your unsaved changes will be lost if you exit without saving.${
+                        exitQueue.length > 1
+                          ? ` (${exitQueue.length} unsaved sheets remaining)`
+                          : ''
+                      }`
+                    : 'Your changes will be lost if you close this sheet without saving.'}
+                </p>
+              </div>
+              <div className="px-5 py-3.5 bg-[#151519] flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isAppExitFlow) {
+                      cancelAppExit();
+                    } else {
+                      setClosePromptDocId(null);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 text-[12px] font-medium rounded border border-white/15 text-zinc-200 hover:bg-white/10 transition-colors"
+                >
+                  No
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isAppExitFlow) {
+                      advanceExitAfterDoc(closingDoc.id);
+                    } else {
+                      forceCloseDoc(closingDoc.id);
+                    }
+                  }}
+                  className="px-3.5 py-1.5 text-[12px] font-medium rounded border border-red-400/35 bg-red-500/15 text-red-200 hover:bg-red-500/25 transition-colors"
+                >
+                  Don&apos;t Save &amp; Close
+                </button>
+                <button
+                  type="button"
+                  disabled={isExporting !== null}
+                  onClick={async () => {
+                    if (closingDoc.smartObjectSource) {
+                      await handleSaveSmartObject(closingDoc.id);
+                      if (isAppExitFlow) {
+                        advanceExitAfterDoc(closingDoc.id);
+                      } else {
+                        forceCloseDoc(closingDoc.id);
+                      }
+                      return;
+                    }
+                    const ok = await handleSaveActivePsd(false, closingDoc.id);
+                    if (ok) {
+                      if (isAppExitFlow) {
+                        advanceExitAfterDoc(closingDoc.id);
+                      } else {
+                        forceCloseDoc(closingDoc.id);
+                      }
+                    }
+                  }}
+                  className="px-4 py-1.5 text-[12px] font-semibold rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] disabled:opacity-50 transition-colors"
+                >
+                  {isExporting === 'psd' ? 'Saving…' : 'Save'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
