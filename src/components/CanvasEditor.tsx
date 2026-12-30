@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   Box,
   Check,
+  ChevronDown,
   FileImage,
   FlipHorizontal,
   FolderOpen,
@@ -10,6 +11,7 @@ import {
   Move,
   RotateCcw,
   Save,
+  Search,
   X,
   ZoomIn,
 } from 'lucide-react';
@@ -72,6 +74,76 @@ export interface OpenDocTab {
   savedAt?: number;
   isDirty?: boolean;
 }
+
+const DocTabItem = React.memo<{
+  doc: OpenDocTab;
+  isActive: boolean;
+  onSwitch: (id: string) => void;
+  onClose: (id: string) => void;
+  tabZoomBadgeRef?: React.RefObject<HTMLSpanElement | null>;
+  initialPct?: string;
+}>(({ doc, isActive, onSwitch, onClose, tabZoomBadgeRef, initialPct }) => (
+  <button
+    data-doc-tab-id={doc.id}
+    onClick={() => onSwitch(doc.id)}
+    title={doc.filePath ? `${doc.title}\n${doc.filePath}` : doc.title}
+    style={{ contain: 'layout style' }}
+    className={`group flex items-center gap-1.5 h-full px-2.5 text-[11px] rounded-t-[3px] max-w-[290px] shrink-0 border-x transition-colors ${
+      isActive
+        ? 'bg-[#1f1f24] border-t-2 border-t-[#E5A93C] border-x-white/10 text-zinc-100'
+        : 'bg-[#18181c] border-t-2 border-t-transparent border-x-white/5 text-zinc-400 hover:text-zinc-200 hover:bg-[#1c1c22]'
+    }`}
+  >
+    <FileImage
+      className={`w-3 h-3 shrink-0 ${
+        doc.isSmartObject
+          ? 'text-sky-400'
+          : isActive
+          ? 'text-[#E5A93C]'
+          : 'text-zinc-500'
+      }`}
+    />
+    {doc.isSmartObject && (
+      <span className="text-[9px] font-mono-tabular font-bold px-1 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 shrink-0">
+        SO
+      </span>
+    )}
+    <span className="truncate font-medium">
+      {doc.title}
+      {doc.isDirty && (
+        <span className="ml-1 text-[#E5A93C] font-bold" title="Unsaved changes">
+          *
+        </span>
+      )}
+    </span>
+    {doc.savedAt && !doc.isDirty && (
+      <span className="text-[9px] font-mono-tabular px-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+        Saved
+      </span>
+    )}
+    {isActive && (
+      <span
+        ref={tabZoomBadgeRef}
+        className="text-[9px] font-mono-tabular text-zinc-400 shrink-0"
+      >
+        {initialPct}
+      </span>
+    )}
+    <span
+      role="button"
+      tabIndex={-1}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose(doc.id);
+      }}
+      title={`Close ${doc.title}`}
+      className="ml-0.5 p-0.5 rounded text-zinc-500 hover:text-white hover:bg-white/15 shrink-0"
+    >
+      <X className="w-2.5 h-2.5" />
+    </span>
+  </button>
+));
+DocTabItem.displayName = 'DocTabItem';
 
 interface CanvasEditorProps {
   sheet: AlbumSheet;
@@ -194,7 +266,7 @@ interface CanvasEditorProps {
   onSelectClipPhoto?: (slotId: string) => void;
   shapeOptions?: ShapeToolOptions;
   onCreateShapeLayer?: (
-    rect: { x: number; y: number; width: number; height: number },
+    rect: { x: number; y: number; width: number; height: number; rotation?: number },
     options: ShapeToolOptions
   ) => void;
   onEditSmartObjectContents?: (layerId: string) => void;
@@ -987,7 +1059,18 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   const [isAltHeld, setIsAltHeld] = useState(false);
   const [isZHeld, setIsZHeld] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
+  const [tabListOpen, setTabListOpen] = useState(false);
+  const [tabListQuery, setTabListQuery] = useState('');
+  const tabBarScrollRef = useRef<HTMLDivElement>(null);
   const maskThumbTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!activeDocId || !tabBarScrollRef.current) return;
+    const activeBtn = tabBarScrollRef.current.querySelector<HTMLElement>(
+      `[data-doc-tab-id="${CSS.escape(activeDocId)}"]`
+    );
+    activeBtn?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [activeDocId, openDocs.length]);
   const maskPreviewRafRef = useRef<number | null>(null);
   const [pickedSwatch, setPickedSwatch] = useState<{ hex: string; x: number; y: number } | null>(null);
   const pickedTimerRef = useRef<number | null>(null);
@@ -2016,19 +2099,46 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       if (shapeStartRef.current) {
         const ss = shapeStartRef.current;
         const pt = toLogical(e.clientX, e.clientY);
+        const kind = cur.shapeOptions?.kind || 'rect';
         let dx = pt.x - ss.x;
         let dy = pt.y - ss.y;
-        if (e.shiftKey) {
-          const s = Math.max(Math.abs(dx), Math.abs(dy));
-          dx = dx < 0 ? -s : s;
-          dy = dy < 0 ? -s : s;
+        let liveD = '';
+
+        if (kind === 'line') {
+          let ex = pt.x;
+          let ey = pt.y;
+          if (e.shiftKey) {
+            const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+            const len = Math.hypot(dx, dy);
+            dx = Math.cos(angle) * len;
+            dy = Math.sin(angle) * len;
+          }
+          const sx = e.altKey ? ss.x - dx : ss.x;
+          const sy = e.altKey ? ss.y - dy : ss.y;
+          ex = ss.x + dx;
+          ey = ss.y + dy;
+          liveD = `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+        } else {
+          if (e.shiftKey) {
+            const s = Math.max(Math.abs(dx), Math.abs(dy));
+            dx = dx < 0 ? -s : s;
+            dy = dy < 0 ? -s : s;
+          }
+          const rx = e.altKey ? ss.x - Math.abs(dx) : Math.min(ss.x, ss.x + dx);
+          const ry = e.altKey ? ss.y - Math.abs(dy) : Math.min(ss.y, ss.y + dy);
+          const rw = e.altKey ? Math.abs(dx) * 2 : Math.abs(dx);
+          const rh = e.altKey ? Math.abs(dy) * 2 : Math.abs(dy);
+          if (kind === 'ellipse') {
+            const cx = rx + rw / 2;
+            const cy = ry + rh / 2;
+            const rxE = Math.max(0.5, rw / 2);
+            const ryE = Math.max(0.5, rh / 2);
+            liveD = `M ${(cx - rxE).toFixed(1)} ${cy.toFixed(1)} A ${rxE.toFixed(1)} ${ryE.toFixed(1)} 0 1 0 ${(cx + rxE).toFixed(1)} ${cy.toFixed(1)} A ${rxE.toFixed(1)} ${ryE.toFixed(1)} 0 1 0 ${(cx - rxE).toFixed(1)} ${cy.toFixed(1)} Z`;
+          } else {
+            const rectPts = buildRectPoints(rx, ry, rx + rw, ry + rh);
+            liveD = selectionPointsToSvgPath(rectPts);
+          }
         }
-        const rx = Math.min(ss.x, ss.x + dx);
-        const ry = Math.min(ss.y, ss.y + dy);
-        const rw = Math.abs(dx);
-        const rh = Math.abs(dy);
-        const rectPts = buildRectPoints(rx, ry, rx + rw, ry + rh);
-        const liveD = selectionPointsToSvgPath(rectPts);
         if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', liveD);
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', liveD);
         return;
@@ -2632,20 +2742,53 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
         if (liveLassoUnderPathRef.current) liveLassoUnderPathRef.current.setAttribute('d', '');
         if (liveLassoPathRef.current) liveLassoPathRef.current.setAttribute('d', '');
         const pt = toLogical(e.clientX, e.clientY);
+        const kind = cur.shapeOptions?.kind || 'rect';
         let dx = pt.x - ss.x;
         let dy = pt.y - ss.y;
+        if (kind === 'line') {
+          if (e.shiftKey) {
+            const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+            const len = Math.hypot(dx, dy);
+            dx = Math.cos(angle) * len;
+            dy = Math.sin(angle) * len;
+          }
+          const sx = e.altKey ? ss.x - dx : ss.x;
+          const sy = e.altKey ? ss.y - dy : ss.y;
+          const ex = ss.x + dx;
+          const ey = ss.y + dy;
+          const length = Math.hypot(ex - sx, ey - sy);
+          if (length >= 8 && cur.shapeOptions && cur.onCreateShapeLayer) {
+            const midX = (sx + ex) / 2;
+            const midY = (sy + ey) / 2;
+            const thickness = Math.max(12, Math.round((cur.shapeOptions.strokeWidth || 4) * 2 + 8));
+            const rotDeg = (Math.atan2(ey - sy, ex - sx) * 180) / Math.PI;
+            cur.onCreateShapeLayer(
+              {
+                x: midX - length / 2,
+                y: midY - thickness / 2,
+                width: length,
+                height: thickness,
+                rotation: Math.round(rotDeg * 10) / 10,
+              },
+              cur.shapeOptions
+            );
+          }
+          return;
+        }
         if (e.shiftKey) {
           const s = Math.max(Math.abs(dx), Math.abs(dy));
           dx = dx < 0 ? -s : s;
           dy = dy < 0 ? -s : s;
         }
-        const rw = Math.abs(dx);
-        const rh = Math.abs(dy);
+        const rx = e.altKey ? ss.x - Math.abs(dx) : Math.min(ss.x, ss.x + dx);
+        const ry = e.altKey ? ss.y - Math.abs(dy) : Math.min(ss.y, ss.y + dy);
+        const rw = e.altKey ? Math.abs(dx) * 2 : Math.abs(dx);
+        const rh = e.altKey ? Math.abs(dy) * 2 : Math.abs(dy);
         if (rw >= 6 && rh >= 6 && cur.shapeOptions && cur.onCreateShapeLayer) {
           cur.onCreateShapeLayer(
             {
-              x: Math.min(ss.x, ss.x + dx),
-              y: Math.min(ss.y, ss.y + dy),
+              x: rx,
+              y: ry,
               width: rw,
               height: rh,
             },
@@ -3680,13 +3823,13 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     if (activeGroupIds && activeGroupIds.length > 0) {
       const idSet = new Set(activeGroupIds);
       return sheet.layers.filter(
-        (l) => idSet.has(l.id) && l.visible && l.type !== 'background' && l.type !== 'brush'
+        (l) => idSet.has(l.id) && l.visible && l.type !== 'background'
       );
     }
     if (multiTransformActive) {
       const idSet = new Set(selectedLayerIds);
       return sheet.layers.filter(
-        (l) => idSet.has(l.id) && l.visible && l.type !== 'background' && l.type !== 'brush'
+        (l) => idSet.has(l.id) && l.visible && l.type !== 'background'
       );
     }
     return [];
@@ -3866,114 +4009,169 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   return (
     <div className="relative flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-[#111113]">
       {/* Multi-PSD & Smart Object Open Document Tab Bar (Drop images/PSD here to open at native res!) */}
-      <div
-        onDragOver={(e) => {
-          if (e.dataTransfer?.types?.includes('Files')) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
-            e.currentTarget.setAttribute('data-tab-drop', '1');
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      <div className="h-7 shrink-0 flex items-center bg-[#141417] border-b border-white/10 select-none relative">
+        <div
+          ref={tabBarScrollRef}
+          onWheel={(e) => {
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && tabBarScrollRef.current) {
+              tabBarScrollRef.current.scrollLeft += e.deltaY;
+            }
+          }}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              e.currentTarget.setAttribute('data-tab-drop', '1');
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              e.currentTarget.removeAttribute('data-tab-drop');
+            }
+          }}
+          onDrop={(e) => {
             e.currentTarget.removeAttribute('data-tab-drop');
-          }
-        }}
-        onDrop={(e) => {
-          e.currentTarget.removeAttribute('data-tab-drop');
-          const files = Array.from(e.dataTransfer?.files || []);
-          if (files.length === 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          if (onDropFilesOnTabBar) {
-            onDropFilesOnTabBar(files);
-          } else {
-            onDropExternalPsd(files.filter((f) => /\.psd$/i.test(f.name)));
-          }
-        }}
-        className="h-7 shrink-0 flex items-center gap-0.5 bg-[#141417] border-b border-white/10 data-[tab-drop=1]:border-[#E5A93C] data-[tab-drop=1]:bg-[#E5A93C]/12 px-1.5 select-none overflow-x-auto no-scrollbar transition-colors"
-        title="Drop JPG, PNG, WebP, or PSD files here to open in a new tab at original resolution"
-      >
-        {openDocs.map((doc) => {
-          const isActive = doc.id === activeDocId;
-          return (
+            const files = Array.from(e.dataTransfer?.files || []);
+            if (files.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (onDropFilesOnTabBar) {
+              onDropFilesOnTabBar(files);
+            } else {
+              onDropExternalPsd(files.filter((f) => /\.psd$/i.test(f.name)));
+            }
+          }}
+          className="flex-1 min-w-0 h-full flex items-center gap-0.5 data-[tab-drop=1]:bg-[#E5A93C]/12 px-1.5 overflow-x-auto no-scrollbar transition-colors"
+          title="Drop JPG, PNG, WebP, or PSD files here to open in a new tab at original resolution (scroll wheel to browse tabs)"
+        >
+          {openDocs.map((doc) => {
+            const isActive = doc.id === activeDocId;
+            return (
+              <DocTabItem
+                key={doc.id}
+                doc={doc}
+                isActive={isActive}
+                onSwitch={onSwitchDoc}
+                onClose={onCloseDoc}
+                tabZoomBadgeRef={isActive ? tabZoomBadgeRef : undefined}
+                initialPct={isActive ? initialPct : undefined}
+              />
+            );
+          })}
+          {openDocs.length === 0 && (
+            <span className="text-[10px] font-mono-tabular text-zinc-500 px-2">
+              No sheet open · Drop .PSD / image here or on workspace, or press Ctrl+N
+            </span>
+          )}
+        </div>
+
+        {/* Fast Tab Switcher & Count (handles up to 100 open PSDs effortlessly) */}
+        {openDocs.length > 0 && (
+          <div className="relative shrink-0 h-full flex items-center gap-1 pr-1.5 pl-1 border-l border-white/10 bg-[#141417]">
             <button
-              key={doc.id}
-              onClick={() => onSwitchDoc(doc.id)}
-              title={doc.filePath ? `${doc.title}\n${doc.filePath}` : doc.title}
-              className={`group flex items-center gap-1.5 h-full px-2.5 text-[11px] rounded-t-[3px] max-w-[290px] shrink-0 border-x transition-colors ${
-                isActive
-                  ? 'bg-[#1f1f24] border-t-2 border-t-[#E5A93C] border-x-white/10 text-zinc-100'
-                  : 'bg-[#18181c] border-t-2 border-t-transparent border-x-white/5 text-zinc-400 hover:text-zinc-200 hover:bg-[#1c1c22]'
+              type="button"
+              onClick={() => {
+                setTabListOpen((v) => !v);
+                setTabListQuery('');
+              }}
+              title={`Browse & search all open PSD tabs (${openDocs.length} / 100)`}
+              className={`h-5 px-1.5 rounded text-[10px] font-mono-tabular flex items-center gap-1 transition-colors ${
+                tabListOpen
+                  ? 'bg-[#E5A93C] text-[#0D0D0F] font-semibold'
+                  : 'text-zinc-300 hover:bg-white/10'
               }`}
             >
-              <FileImage
-                className={`w-3 h-3 shrink-0 ${
-                  doc.isSmartObject
-                    ? 'text-sky-400'
-                    : isActive
-                    ? 'text-[#E5A93C]'
-                    : 'text-zinc-500'
-                }`}
-              />
-              {doc.isSmartObject && (
-                <span className="text-[9px] font-mono-tabular font-bold px-1 rounded bg-sky-500/20 text-sky-300 border border-sky-400/30 shrink-0">
-                  SO
-                </span>
-              )}
-              <span className="truncate font-medium">
-                {doc.title}
-                {doc.isDirty && (
-                  <span
-                    className="ml-1 text-[#E5A93C] font-bold"
-                    title="Unsaved changes"
-                  >
-                    *
-                  </span>
-                )}
-              </span>
-              {doc.savedAt && !doc.isDirty && (
-                <span className="text-[9px] font-mono-tabular px-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-                  Saved
-                </span>
-              )}
-              {isActive && (
-                <span
-                  ref={tabZoomBadgeRef}
-                  className="text-[9px] font-mono-tabular text-zinc-400 shrink-0"
-                >
-                  {initialPct}
-                </span>
-              )}
-              <span
-                role="button"
-                tabIndex={-1}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseDoc(doc.id);
-                }}
-                title={`Close ${doc.title}`}
-                className="ml-0.5 p-0.5 rounded text-zinc-500 hover:text-white hover:bg-white/15 shrink-0"
-              >
-                <X className="w-2.5 h-2.5" />
-              </span>
+              <span>{openDocs.length}/100</span>
+              <ChevronDown className="w-3 h-3" />
             </button>
-          );
-        })}
-        {openDocs.length === 0 && (
-          <span className="text-[10px] font-mono-tabular text-zinc-500 px-2">
-            No sheet open · Drop .PSD / image here or on workspace, or press Ctrl+N
-          </span>
-        )}
-        {isSmartObjectDoc && onSaveSmartObject && (
-          <button
-            onClick={() => onSaveSmartObject(activeDocId)}
-            title="Save changes back to parent sheet (Ctrl+S)"
-            className="ml-auto mr-1 flex items-center gap-1 px-2.5 py-0.5 h-5 text-[10px] font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 rounded shrink-0 transition-colors"
-          >
-            <Save className="w-3 h-3" />
-            Save SO (Ctrl+S)
-          </button>
+            {isSmartObjectDoc && onSaveSmartObject && (
+              <button
+                onClick={() => onSaveSmartObject(activeDocId)}
+                title="Save changes back to parent sheet (Ctrl+S)"
+                className="flex items-center gap-1 px-2.5 py-0.5 h-5 text-[10px] font-semibold bg-sky-500 hover:bg-sky-400 text-zinc-950 rounded shrink-0 transition-colors"
+              >
+                <Save className="w-3 h-3" />
+                Save SO (Ctrl+S)
+              </button>
+            )}
+            {tabListOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-[740]"
+                  onClick={() => setTabListOpen(false)}
+                />
+                <div className="absolute right-0 top-full mt-0.5 z-[750] w-72 rounded-md bg-[#1e1e24] border border-white/15 shadow-2xl overflow-hidden flex flex-col max-h-80">
+                  <div className="p-2 border-b border-white/10 bg-[#16161b] flex items-center gap-1.5">
+                    <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    <input
+                      type="text"
+                      autoFocus
+                      value={tabListQuery}
+                      onChange={(e) => setTabListQuery(e.target.value)}
+                      placeholder="Jump to open PSD…"
+                      className="flex-1 min-w-0 bg-transparent text-[11px] text-white placeholder:text-zinc-500 outline-none"
+                    />
+                    {tabListQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setTabListQuery('')}
+                        className="text-zinc-500 hover:text-white"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex-1 overflow-y-auto py-1">
+                    {openDocs
+                      .filter((d) =>
+                        tabListQuery.trim()
+                          ? d.title.toLowerCase().includes(tabListQuery.trim().toLowerCase())
+                          : true
+                      )
+                      .map((d) => {
+                        const active = d.id === activeDocId;
+                        return (
+                          <div
+                            key={`jump-${d.id}`}
+                            className={`group flex items-center gap-1 px-2 py-1 text-[11px] ${
+                              active
+                                ? 'bg-[#E5A93C]/20 text-[#E5A93C] font-medium'
+                                : 'text-zinc-200 hover:bg-white/8'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onSwitchDoc(d.id);
+                                setTabListOpen(false);
+                              }}
+                              className="flex-1 min-w-0 text-left truncate flex items-center gap-1.5"
+                            >
+                              <FileImage className="w-3 h-3 shrink-0 opacity-75" />
+                              <span className="truncate">{d.title}</span>
+                              {d.isDirty && (
+                                <span className="text-[#E5A93C] font-bold shrink-0">*</span>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onCloseDoc(d.id);
+                              }}
+                              title={`Close ${d.title}`}
+                              className="p-0.5 rounded text-zinc-500 hover:text-rose-400 hover:bg-white/10 shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
         )}
       </div>
 

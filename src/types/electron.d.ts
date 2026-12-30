@@ -13,6 +13,8 @@ export interface WorkRecordEntry {
   filePath?: string;
   action: 'save' | 'save-as' | 'export-psd' | 'export-jpg';
   usedImages: string[];
+  recordFile?: string;
+  monthLabel?: string;
 }
 
 export interface RapidElectronBridge {
@@ -52,9 +54,12 @@ export interface RapidElectronBridge {
     filePath: string
   ) => Promise<{ ok: boolean; data?: Uint8Array; error?: string }>;
   openPath?: (targetPath: string) => Promise<{ ok: boolean; error?: string }>;
+  copyImageToClipboard?: (
+    data: ArrayBuffer | Uint8Array
+  ) => Promise<{ ok: boolean; error?: string }>;
   confirmExit?: () => Promise<{ ok: boolean }>;
   onCloseRequested?: (cb: () => void) => () => void;
-  loadWorkRecords: () => Promise<{ filePath: string; records: WorkRecordEntry[] }>;
+  loadWorkRecords: () => Promise<{ filePath: string; files?: string[]; records: WorkRecordEntry[] }>;
   appendWorkRecord: (
     record: WorkRecordEntry
   ) => Promise<{ ok: boolean; filePath?: string; count?: number; error?: string }>;

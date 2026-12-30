@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, shell, clipboard, nativeImage } = require('electron');
 const path = require('path');
 const http = require('http');
 const net = require('net');
@@ -46,26 +46,102 @@ function saveDialogDir(key, dirPath) {
   }
 }
 
-function readWorkRecords() {
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function getWorkRecordsDir() {
+  return path.dirname(getWorkRecordsPath());
+}
+
+function getMonthKeyFromTimestamp(ts) {
+  const d = new Date(typeof ts === 'number' && Number.isFinite(ts) ? ts : Date.now());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function getMonthLabelFromKey(ym) {
+  const m = /^(\d{4})-(\d{2})$/.exec(ym || '');
+  if (!m) return ym || 'Archive';
+  const idx = Math.max(0, Math.min(11, parseInt(m[2], 10) - 1));
+  return `${MONTH_NAMES[idx]} ${m[1]}`;
+}
+
+function getMonthlyWorkRecordsPath(ym) {
+  return path.join(getWorkRecordsDir(), `rapid_records_${ym}.json`);
+}
+
+function listMonthlyWorkRecordFiles() {
   try {
-    const p = getWorkRecordsPath();
-    if (!fs.existsSync(p)) return [];
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    const dir = getWorkRecordsDir();
+    if (!fs.existsSync(dir)) return [];
+    return fs
+      .readdirSync(dir)
+      .filter((f) => /^rapid_records_\d{4}-\d{2}\.json$/i.test(f))
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+function readJsonArraySafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
   }
 }
 
-function writeWorkRecords(records) {
+function writeJsonArraySafe(filePath, records) {
   try {
-    const p = getWorkRecordsPath();
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(records, null, 2), 'utf8');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(records, null, 2), 'utf8');
     return true;
   } catch {
     return false;
   }
+}
+
+function readAllWorkRecords() {
+  const dir = getWorkRecordsDir();
+  const files = listMonthlyWorkRecordFiles();
+  const merged = [];
+  const seenIds = new Set();
+
+  for (const fileName of files) {
+    const m = /^rapid_records_(\d{4}-\d{2})\.json$/i.exec(fileName);
+    const ym = m ? m[1] : '';
+    const monthLabel = getMonthLabelFromKey(ym);
+    const rows = readJsonArraySafe(path.join(dir, fileName));
+    for (const r of rows) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.id && seenIds.has(r.id)) continue;
+      if (r.id) seenIds.add(r.id);
+      merged.push({ ...r, recordFile: fileName, monthLabel });
+    }
+  }
+
+  // Backward-compatible read of legacy single-file log if present
+  const legacyPath = getWorkRecordsPath();
+  if (fs.existsSync(legacyPath)) {
+    const legacyRows = readJsonArraySafe(legacyPath);
+    for (const r of legacyRows) {
+      if (!r || typeof r !== 'object') continue;
+      if (r.id && seenIds.has(r.id)) continue;
+      if (r.id) seenIds.add(r.id);
+      const ym = getMonthKeyFromTimestamp(r.timestamp);
+      merged.push({
+        ...r,
+        recordFile: r.recordFile || `rapid_records_${ym}.json`,
+        monthLabel: r.monthLabel || getMonthLabelFromKey(ym),
+      });
+    }
+  }
+
+  merged.sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
+  return { records: merged, files };
 }
 
 function registerIpcHandlers() {
@@ -280,6 +356,22 @@ function registerIpcHandlers() {
     }
   });
 
+  // Write PNG/JPEG image bytes directly to OS clipboard (for WhatsApp / browser Ctrl+V paste)
+  ipcMain.handle('clipboard:write-image', async (_event, data) => {
+    try {
+      if (!data) return { ok: false, error: 'No image data' };
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const img = nativeImage.createFromBuffer(buf);
+      if (img.isEmpty()) {
+        return { ok: false, error: 'Decoded image was empty' };
+      }
+      clipboard.writeImage(img);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? String(err.message) : 'Clipboard failed' };
+    }
+  });
+
   // Confirm full app exit after renderer finishes checking/saving all dirty sheets
   ipcMain.handle('app:confirm-exit', async () => {
     isForceQuitting = true;
@@ -295,11 +387,13 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
-  // Work records persistence (rapid_work_records.json inside userData)
+  // Monthly partitioned work records (rapid_records_YYYY-MM.json inside userData)
   ipcMain.handle('work-records:load', async () => {
+    const { records, files } = readAllWorkRecords();
     return {
-      filePath: getWorkRecordsPath(),
-      records: readWorkRecords(),
+      filePath: getWorkRecordsDir(),
+      files,
+      records,
     };
   });
 
@@ -307,15 +401,32 @@ function registerIpcHandlers() {
     if (!record || typeof record !== 'object') {
       return { ok: false, error: 'Invalid record' };
     }
-    const existing = readWorkRecords();
-    const next = [record, ...existing].slice(0, 5000);
-    const ok = writeWorkRecords(next);
-    return { ok, filePath: getWorkRecordsPath(), count: next.length };
+    const ym = getMonthKeyFromTimestamp(record.timestamp);
+    const fileName = `rapid_records_${ym}.json`;
+    const filePath = getMonthlyWorkRecordsPath(ym);
+    const monthLabel = getMonthLabelFromKey(ym);
+    const existing = readJsonArraySafe(filePath);
+    const enriched = { ...record, recordFile: fileName, monthLabel };
+    const next = [enriched, ...existing.filter((r) => !r || r.id !== enriched.id)].slice(0, 5000);
+    const ok = writeJsonArraySafe(filePath, next);
+    return { ok, filePath, count: next.length };
   });
 
   ipcMain.handle('work-records:clear', async () => {
-    const ok = writeWorkRecords([]);
-    return { ok, filePath: getWorkRecordsPath() };
+    const dir = getWorkRecordsDir();
+    let ok = true;
+    try {
+      for (const fileName of listMonthlyWorkRecordFiles()) {
+        fs.unlinkSync(path.join(dir, fileName));
+      }
+      const legacyPath = getWorkRecordsPath();
+      if (fs.existsSync(legacyPath)) {
+        fs.unlinkSync(legacyPath);
+      }
+    } catch {
+      ok = false;
+    }
+    return { ok, filePath: dir };
   });
 
   // Detachable Full Images Browser Window ("Split THIS")

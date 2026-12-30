@@ -35,7 +35,18 @@ interface ConversionSummary {
   pdfSizeBytes: number;
   outputDir: string | null;
   pdfFilePath: string | null;
+  pdfFileName: string;
   isWebZip: boolean;
+}
+
+function sanitizePdfBaseName(raw: string): string {
+  const stripped = (raw || '')
+    .trim()
+    .replace(/\.pdf$/i, '')
+    .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped || 'Album Work';
 }
 
 function joinPath(base: string, ...parts: string[]): string {
@@ -112,8 +123,10 @@ function formatSize(bytes: number): string {
 export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onClose }) => {
   const [sourceMode, setSourceMode] = useState<SourceMode>('psds');
   const [selectedFolderPath, setSelectedFolderPath] = useState<string>('');
+  const [pdfFileName, setPdfFileName] = useState<string>('Album Work');
   const [webFiles, setWebFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
+  const [activeStage, setActiveStage] = useState<1 | 2 | 3>(1);
   const [progressText, setProgressText] = useState('');
   const [progressDone, setProgressDone] = useState(0);
   const [progressTotal, setProgressTotal] = useState(0);
@@ -208,102 +221,138 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
     }
 
     setBusy(true);
+    setActiveStage(sourceMode === 'psds' ? 1 : 2);
     setProgressDone(0);
     setProgressTotal(1);
 
+    const yieldUi = () => new Promise<void>((r) => setTimeout(r, 0));
+
     try {
-      const pdfDoc = await PDFDocument.create();
       let jpgCount = 0;
       let resizedCount = 0;
       let pdfPages = 0;
 
-      if (isElectron && window.rapidElectron?.listFiles && window.rapidElectron?.readFile && window.rapidElectron?.saveBinary) {
-        const exts = sourceMode === 'psds' ? ['.psd'] : ['.jpg', '.jpeg'];
-        const entries = await window.rapidElectron.listFiles(selectedFolderPath, exts);
-        if (entries.length === 0) {
-          throw new Error(
-            sourceMode === 'psds'
-              ? 'No .psd files found in the selected folder.'
-              : 'No .jpg/.jpeg files found in the selected folder.'
-          );
-        }
-
+      if (
+        isElectron &&
+        window.rapidElectron?.listFiles &&
+        window.rapidElectron?.readFile &&
+        window.rapidElectron?.saveBinary
+      ) {
+        const safeBase = sanitizePdfBaseName(pdfFileName);
+        const outPdfName = `${safeBase}.pdf`;
         const jpgsDir =
           sourceMode === 'psds' ? joinPath(selectedFolderPath, 'Jpgs') : selectedFolderPath;
         const resizedDir = joinPath(jpgsDir, 'Resized');
-        const pdfPath = joinPath(resizedDir, 'Album_Proof.pdf');
+        const pdfPath = joinPath(resizedDir, outPdfName);
 
-        setProgressTotal(entries.length + 1);
-
-        for (let i = 0; i < entries.length; i++) {
-          const item = entries[i];
-          const base = stripExt(item.name);
-          setProgressText(`Converting ${item.name} (${i + 1} of ${entries.length})…`);
-          setProgressDone(i);
-
-          const readRes = await window.rapidElectron.readFile(item.path);
-          if (!readRes.ok || !readRes.data) {
-            throw new Error(`Could not read "${item.name}": ${readRes.error || 'unknown error'}`);
+        // ─── STAGE 1: PSDs → Full-Res Original-DPI JPGs (one by one, free memory after each) ───
+        const dpiByBase = new Map<string, number>();
+        if (sourceMode === 'psds') {
+          const psdEntries = await window.rapidElectron.listFiles(selectedFolderPath, ['.psd']);
+          if (psdEntries.length === 0) {
+            throw new Error('No .psd files found in the selected folder.');
           }
+          setActiveStage(1);
+          setProgressTotal(psdEntries.length);
 
-          let fullJpegBytes: Uint8Array;
-          let origDpi = 300;
-
-          if (sourceMode === 'psds') {
+          for (let i = 0; i < psdEntries.length; i++) {
+            const item = psdEntries[i];
+            const base = stripExt(item.name);
+            setProgressText(`Stage 1/3 · Converting ${item.name} → Full-Res JPG…`);
+            setProgressDone(i);
+            const readRes = await window.rapidElectron.readFile(item.path);
+            if (!readRes.ok || !readRes.data) {
+              throw new Error(`Could not read "${item.name}": ${readRes.error || 'unknown error'}`);
+            }
             const converted = await renderPsdBytesToJpg(readRes.data);
-            fullJpegBytes = converted.jpeg;
-            origDpi = converted.dpi;
+            dpiByBase.set(base.toLowerCase(), converted.dpi);
             const jpgOutPath = joinPath(jpgsDir, `${base}.jpg`);
-            const savedFull = await window.rapidElectron.saveBinary(jpgOutPath, fullJpegBytes);
+            const savedFull = await window.rapidElectron.saveBinary(jpgOutPath, converted.jpeg);
             if (!savedFull.ok) {
               throw new Error(`Failed to save "${base}.jpg": ${savedFull.error || ''}`);
             }
             jpgCount++;
-          } else {
-            fullJpegBytes = readRes.data;
-            origDpi = readJpegDpi(fullJpegBytes, 300);
+            setProgressDone(i + 1);
+            await yieldUi();
           }
+        }
 
-          // Resize proportionally to 120 DPI inside Resized/ subfolder
-          const resized = await resizeImageBytesToDpi(fullJpegBytes, 'image/jpeg', origDpi, 120, 0.84);
+        // ─── STAGE 2: Full-Res JPGs → 120 DPI Resized (strictly AFTER Stage 1 completes) ───
+        const jpgEntries = await window.rapidElectron.listFiles(jpgsDir, ['.jpg', '.jpeg']);
+        if (jpgEntries.length === 0) {
+          throw new Error('No .jpg/.jpeg files found to resize.');
+        }
+        setActiveStage(2);
+        setProgressTotal(jpgEntries.length);
+        const resizedFiles: Array<{ name: string; path: string }> = [];
+
+        for (let i = 0; i < jpgEntries.length; i++) {
+          const item = jpgEntries[i];
+          const base = stripExt(item.name);
+          setProgressText(`Stage 2/3 · Resizing ${item.name} → 120 DPI…`);
+          setProgressDone(i);
+          const readRes = await window.rapidElectron.readFile(item.path);
+          if (!readRes.ok || !readRes.data) {
+            throw new Error(`Could not read "${item.name}": ${readRes.error || 'unknown error'}`);
+          }
+          const origDpi = dpiByBase.get(base.toLowerCase()) ?? readJpegDpi(readRes.data, 300);
+          const resized = await resizeImageBytesToDpi(readRes.data, 'image/jpeg', origDpi, 120, 0.84);
           const resizedOutPath = joinPath(resizedDir, `${base}.jpg`);
           const savedResized = await window.rapidElectron.saveBinary(resizedOutPath, resized.jpeg);
           if (!savedResized.ok) {
             throw new Error(`Failed to save resized "${base}.jpg": ${savedResized.error || ''}`);
           }
+          resizedFiles.push({ name: `${base}.jpg`, path: resizedOutPath });
           resizedCount++;
+          setProgressDone(i + 1);
+          await yieldUi();
+        }
 
-          // Embed ONLY the 120-DPI Resized image into Album_Proof.pdf
-          const embeddedImg = await pdfDoc.embedJpg(resized.jpeg);
-          const pageW = (resized.width / 120) * 72; // PDF points (72 pt/in)
-          const pageH = (resized.height / 120) * 72;
+        // ─── STAGE 3: 120 DPI Resized JPGs → Album_Proof.pdf (strictly AFTER Stage 2 completes) ───
+        setActiveStage(3);
+        setProgressTotal(resizedFiles.length + 1);
+        const pdfDoc = await PDFDocument.create();
+
+        for (let i = 0; i < resizedFiles.length; i++) {
+          const rf = resizedFiles[i];
+          setProgressText(`Stage 3/3 · Adding ${rf.name} to ${outPdfName}…`);
+          setProgressDone(i);
+          const readRes = await window.rapidElectron.readFile(rf.path);
+          if (!readRes.ok || !readRes.data) {
+            throw new Error(`Could not read resized "${rf.name}"`);
+          }
+          const embeddedImg = await pdfDoc.embedJpg(readRes.data);
+          const pageW = (embeddedImg.width / 120) * 72;
+          const pageH = (embeddedImg.height / 120) * 72;
           const page = pdfDoc.addPage([pageW, pageH]);
           page.drawImage(embeddedImg, { x: 0, y: 0, width: pageW, height: pageH });
           pdfPages++;
+          await yieldUi();
         }
 
-        setProgressText('Building multi-page Album_Proof.pdf…');
-        setProgressDone(entries.length);
+        setProgressText(`Stage 3/3 · Saving ${outPdfName}…`);
+        setProgressDone(resizedFiles.length);
         const pdfBytes = await pdfDoc.save();
         const savedPdf = await window.rapidElectron.saveBinary(pdfPath, pdfBytes);
         if (!savedPdf.ok) {
-          throw new Error(`Failed to save Album_Proof.pdf: ${savedPdf.error || ''}`);
+          throw new Error(`Failed to save ${outPdfName}: ${savedPdf.error || ''}`);
         }
+        setProgressDone(resizedFiles.length + 1);
 
-        setProgressDone(entries.length + 1);
         setSummary({
           mode: sourceMode,
-          totalProcessed: entries.length,
+          totalProcessed: resizedFiles.length,
           jpgCount,
           resizedCount,
           pdfPages,
           pdfSizeBytes: pdfBytes.byteLength,
           outputDir: resizedDir,
           pdfFilePath: pdfPath,
+          pdfFileName: outPdfName,
           isWebZip: false,
         });
       } else {
-        // Web preview fallback: process selected files and download structured ZIP containing Jpgs/, Resized/, and Album_Proof.pdf
+        // Web preview fallback: strict 3 sequential stages into structured ZIP
         const filtered = webFiles
           .filter((f) =>
             sourceMode === 'psds' ? /\.psd$/i.test(f.name) : /\.jpe?g$/i.test(f.name)
@@ -319,67 +368,100 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
         }
 
         const zip = new JSZip();
-        setProgressTotal(filtered.length + 1);
+        const stage1Items: Array<{ base: string; bytes: Uint8Array; dpi: number }> = [];
 
-        for (let i = 0; i < filtered.length; i++) {
-          const f = filtered[i];
-          const base = stripExt(f.name);
-          setProgressText(`Converting ${f.name} (${i + 1} of ${filtered.length})…`);
-          setProgressDone(i);
-          const bytes = new Uint8Array(await f.arrayBuffer());
-
-          let fullJpegBytes: Uint8Array;
-          let origDpi = 300;
-          if (sourceMode === 'psds') {
-            const converted = await renderPsdBytesToJpg(bytes);
-            fullJpegBytes = converted.jpeg;
-            origDpi = converted.dpi;
-            zip.file(`Jpgs/${base}.jpg`, fullJpegBytes);
+        // STAGE 1: PSDs → Full-Res JPGs
+        if (sourceMode === 'psds') {
+          setActiveStage(1);
+          setProgressTotal(filtered.length);
+          for (let i = 0; i < filtered.length; i++) {
+            const f = filtered[i];
+            const base = stripExt(f.name);
+            setProgressText(`Stage 1/3 · Converting ${f.name} → Full-Res JPG…`);
+            setProgressDone(i);
+            const raw = new Uint8Array(await f.arrayBuffer());
+            const converted = await renderPsdBytesToJpg(raw);
+            zip.file(`Jpgs/${base}.jpg`, converted.jpeg);
+            stage1Items.push({ base, bytes: converted.jpeg, dpi: converted.dpi });
             jpgCount++;
-          } else {
-            fullJpegBytes = bytes;
-            origDpi = readJpegDpi(bytes, 300);
+            setProgressDone(i + 1);
+            await yieldUi();
           }
+        } else {
+          for (const f of filtered) {
+            const base = stripExt(f.name);
+            const raw = new Uint8Array(await f.arrayBuffer());
+            stage1Items.push({ base, bytes: raw, dpi: readJpegDpi(raw, 300) });
+          }
+        }
 
-          const resized = await resizeImageBytesToDpi(fullJpegBytes, 'image/jpeg', origDpi, 120, 0.84);
+        // STAGE 2: Full-Res JPGs → 120 DPI Resized
+        setActiveStage(2);
+        setProgressTotal(stage1Items.length);
+        const stage2Items: Array<{ base: string; jpeg: Uint8Array; width: number; height: number }> = [];
+
+        for (let i = 0; i < stage1Items.length; i++) {
+          const item = stage1Items[i];
+          setProgressText(`Stage 2/3 · Resizing ${item.base}.jpg → 120 DPI…`);
+          setProgressDone(i);
+          const resized = await resizeImageBytesToDpi(item.bytes, 'image/jpeg', item.dpi, 120, 0.84);
           const resizedPath =
-            sourceMode === 'psds' ? `Jpgs/Resized/${base}.jpg` : `Resized/${base}.jpg`;
+            sourceMode === 'psds' ? `Jpgs/Resized/${item.base}.jpg` : `Resized/${item.base}.jpg`;
           zip.file(resizedPath, resized.jpeg);
+          stage2Items.push({ base: item.base, ...resized });
+          // Release full-res bytes reference immediately
+          item.bytes = new Uint8Array(0);
           resizedCount++;
+          setProgressDone(i + 1);
+          await yieldUi();
+        }
 
-          const embeddedImg = await pdfDoc.embedJpg(resized.jpeg);
-          const pageW = (resized.width / 120) * 72;
-          const pageH = (resized.height / 120) * 72;
+        // STAGE 3: 120 DPI Resized JPGs → Custom Named PDF
+        const safeBase = sanitizePdfBaseName(pdfFileName);
+        const outPdfName = `${safeBase}.pdf`;
+        setActiveStage(3);
+        setProgressTotal(stage2Items.length + 1);
+        const pdfDoc = await PDFDocument.create();
+
+        for (let i = 0; i < stage2Items.length; i++) {
+          const item = stage2Items[i];
+          setProgressText(`Stage 3/3 · Adding ${item.base}.jpg to ${outPdfName}…`);
+          setProgressDone(i);
+          const embeddedImg = await pdfDoc.embedJpg(item.jpeg);
+          const pageW = (item.width / 120) * 72;
+          const pageH = (item.height / 120) * 72;
           const page = pdfDoc.addPage([pageW, pageH]);
           page.drawImage(embeddedImg, { x: 0, y: 0, width: pageW, height: pageH });
           pdfPages++;
+          await yieldUi();
         }
 
-        setProgressText('Building multi-page Album_Proof.pdf…');
-        setProgressDone(filtered.length);
+        setProgressText(`Stage 3/3 · Saving ${outPdfName}…`);
+        setProgressDone(stage2Items.length);
         const pdfBytes = await pdfDoc.save();
         const pdfZipPath =
-          sourceMode === 'psds' ? 'Jpgs/Resized/Album_Proof.pdf' : 'Resized/Album_Proof.pdf';
+          sourceMode === 'psds' ? `Jpgs/Resized/${outPdfName}` : `Resized/${outPdfName}`;
         zip.file(pdfZipPath, pdfBytes);
 
         const zipBlob = await zip.generateAsync({ type: 'blob' });
         const url = URL.createObjectURL(zipBlob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'Album_Proof_Package.zip';
+        a.download = `${safeBase.replace(/\s+/g, '_')}_Package.zip`;
         a.click();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
+        setProgressDone(stage2Items.length + 1);
 
-        setProgressDone(filtered.length + 1);
         setSummary({
           mode: sourceMode,
-          totalProcessed: filtered.length,
+          totalProcessed: stage2Items.length,
           jpgCount,
           resizedCount,
           pdfPages,
           pdfSizeBytes: pdfBytes.byteLength,
           outputDir: null,
           pdfFilePath: null,
+          pdfFileName: outPdfName,
           isWebZip: true,
         });
       }
@@ -438,7 +520,7 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
               <p className="text-[10px] mt-1 opacity-80">
                 PSDs → <code className="font-mono-tabular">Jpgs\</code> →{' '}
                 <code className="font-mono-tabular">Resized\</code> (120 DPI) →{' '}
-                <code className="font-mono-tabular">Album_Proof.pdf</code>
+                <code className="font-mono-tabular">{sanitizePdfBaseName(pdfFileName)}.pdf</code>
               </p>
             </button>
             <button
@@ -457,7 +539,7 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
               </div>
               <p className="text-[10px] mt-1 opacity-80">
                 JPGs → <code className="font-mono-tabular">Resized\</code> (120 DPI) →{' '}
-                <code className="font-mono-tabular">Album_Proof.pdf</code>
+                <code className="font-mono-tabular">{sanitizePdfBaseName(pdfFileName)}.pdf</code>
               </p>
             </button>
           </div>
@@ -486,10 +568,65 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
             </div>
           </div>
 
-          {/* Progress Bar */}
+          {/* Custom PDF Filename Input */}
+          <div className="rounded-lg border border-white/10 bg-[#141418] p-3.5">
+            <label className="block text-[12px] font-semibold text-white mb-1.5">
+              PDF File Name
+            </label>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <input
+                  type="text"
+                  disabled={busy}
+                  value={pdfFileName}
+                  onChange={(e) => setPdfFileName(e.target.value)}
+                  placeholder="Album Work"
+                  className="w-full h-9 px-3 pr-12 rounded bg-[#0e0e12] border border-white/15 text-[12.5px] text-white placeholder:text-zinc-500 outline-none focus:border-[#E5A93C] disabled:opacity-50"
+                />
+                <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-mono-tabular text-zinc-400">
+                  .pdf
+                </span>
+              </div>
+            </div>
+            <p className="text-[10px] text-zinc-400 mt-1.5">
+              Saved inside <code className="font-mono-tabular">Resized\</code> as{' '}
+              <code className="font-mono-tabular text-[#E5A93C]">
+                {sanitizePdfBaseName(pdfFileName)}.pdf
+              </code>
+            </p>
+          </div>
+
+          {/* 3-Stage Sequential Progress Bar */}
           {busy && (
-            <div className="rounded-lg border border-[#E5A93C]/35 bg-[#E5A93C]/10 p-3">
-              <div className="flex items-center justify-between text-[11.5px] text-[#E5A93C] mb-1.5">
+            <div className="rounded-lg border border-[#E5A93C]/35 bg-[#E5A93C]/10 p-3 space-y-2">
+              <div className="grid grid-cols-3 gap-1.5 text-[10px] font-medium">
+                {(
+                  [
+                    [1, '1. PSD → JPG'],
+                    [2, '2. Resize 120 DPI'],
+                    [3, '3. Build PDF'],
+                  ] as const
+                ).map(([st, lbl]) => {
+                  const skipped = st === 1 && sourceMode === 'jpgs';
+                  const done = st < activeStage || skipped;
+                  const current = st === activeStage;
+                  return (
+                    <div
+                      key={st}
+                      className={`px-2 py-1 rounded text-center truncate border ${
+                        current
+                          ? 'border-[#E5A93C] bg-[#E5A93C]/20 text-[#E5A93C]'
+                          : done
+                          ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-300'
+                          : 'border-white/10 bg-black/25 text-zinc-500'
+                      }`}
+                    >
+                      {skipped ? '1. Skipped' : lbl}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex items-center justify-between text-[11.5px] text-[#E5A93C]">
                 <span className="flex items-center gap-2 truncate">
                   <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                   {progressText || 'Processing…'}
@@ -533,11 +670,12 @@ export const PdfConverterModal: React.FC<PdfConverterModalProps> = ({ open, onCl
                 )}
                 <div>120-DPI Resized images: {summary.resizedCount}</div>
                 <div>
-                  Album_Proof.pdf: {summary.pdfPages} pages ({formatSize(summary.pdfSizeBytes)})
+                  {summary.pdfFileName}: {summary.pdfPages} pages ({formatSize(summary.pdfSizeBytes)})
                 </div>
                 {summary.isWebZip && (
                   <div className="text-emerald-200/90 font-sans pt-0.5">
-                    Downloaded structured package: <strong>Album_Proof_Package.zip</strong>
+                    Downloaded structured package:{' '}
+                    <strong>{summary.pdfFileName.replace(/\.pdf$/i, '').replace(/\s+/g, '_')}_Package.zip</strong>
                   </div>
                 )}
               </div>

@@ -132,7 +132,10 @@ export function renderShapeToDataUrl(
 
   const effectiveStroke = options.kind === 'line' ? Math.max(2, sw || 4) : sw;
   if (effectiveStroke > 0) {
-    ctx.strokeStyle = options.kind === 'line' ? options.fillColor || options.strokeColor || '#e5a93c' : options.strokeColor || '#ffffff';
+    ctx.strokeStyle =
+      options.kind === 'line'
+        ? options.strokeColor || options.fillColor || '#e5a93c'
+        : options.strokeColor || '#ffffff';
     ctx.lineWidth = effectiveStroke;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';

@@ -12,6 +12,8 @@ import { WorkRecordEntry } from '../types/electron';
 import {
   clearAllWorkRecords,
   exportWorkRecordsJson,
+  getMonthKey,
+  getMonthLabel,
   loadWorkRecords,
 } from '../utils/workRecords';
 
@@ -29,7 +31,8 @@ const ACTION_LABELS: Record<WorkRecordEntry['action'], string> = {
 
 export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClose }) => {
   const [records, setRecords] = useState<WorkRecordEntry[]>([]);
-  const [filePath, setFilePath] = useState('rapid_work_records.json');
+  const [filePath, setFilePath] = useState('rapid_records_YYYY-MM.json');
+  const [recordFiles, setRecordFiles] = useState<string[]>([]);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -39,6 +42,7 @@ export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClos
       const res = await loadWorkRecords();
       setRecords(res.records);
       setFilePath(res.filePath);
+      setRecordFiles(res.files || []);
     } finally {
       setLoading(false);
     }
@@ -69,6 +73,8 @@ export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClos
       if ((rec.sheetName || '').toLowerCase().includes(q)) return true;
       if ((rec.loadedFolderName || '').toLowerCase().includes(q)) return true;
       if ((rec.date || '').toLowerCase().includes(q)) return true;
+      if ((rec.monthLabel || '').toLowerCase().includes(q)) return true;
+      if ((rec.recordFile || '').toLowerCase().includes(q)) return true;
       return (rec.usedImages || []).some((img) => img.toLowerCase().includes(q));
     });
   }, [query, records]);
@@ -79,6 +85,7 @@ export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClos
     if (records.length === 0) return;
     await clearAllWorkRecords();
     setRecords([]);
+    setRecordFiles([]);
   };
 
   const qLower = query.trim().toLowerCase();
@@ -152,8 +159,15 @@ export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClos
               </button>
             )}
           </div>
-          <div className="text-[10px] font-mono-tabular text-zinc-500 truncate">
-            Log file: {filePath}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular text-zinc-500">
+            <span className="truncate">
+              Folder: {filePath}
+            </span>
+            <span className="shrink-0 text-zinc-400">
+              {recordFiles.length > 0
+                ? `Scanning ${recordFiles.length} monthly file${recordFiles.length === 1 ? '' : 's'} (${recordFiles.slice(0, 3).join(', ')}${recordFiles.length > 3 ? ', …' : ''})`
+                : 'Partitioned by month: rapid_records_YYYY-MM.json'}
+            </span>
           </div>
         </div>
 
@@ -181,6 +195,13 @@ export const WorkRecordsModal: React.FC<WorkRecordsModalProps> = ({ open, onClos
                     </span>
                     <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-white/8 text-zinc-300">
                       {ACTION_LABELS[rec.action] || rec.action}
+                    </span>
+                    <span
+                      title={rec.recordFile || `rapid_records_${getMonthKey(rec.timestamp)}.json`}
+                      className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[#E5A93C]/12 border border-[#E5A93C]/30 text-[#E5A93C]"
+                    >
+                      {rec.monthLabel || getMonthLabel(getMonthKey(rec.timestamp))} ·{' '}
+                      {rec.recordFile || `rapid_records_${getMonthKey(rec.timestamp)}.json`}
                     </span>
                   </div>
                   <div className="flex items-center gap-3 text-[10.5px] font-mono-tabular text-zinc-400">

@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('rapidElectron', {
   listFiles: (dirPath, extensions) => ipcRenderer.invoke('fs:list-files', dirPath, extensions),
   readFile: (filePath) => ipcRenderer.invoke('fs:read-file', filePath),
   openPath: (targetPath) => ipcRenderer.invoke('shell:open-path', targetPath),
+  copyImageToClipboard: (data) => ipcRenderer.invoke('clipboard:write-image', data),
   confirmExit: () => ipcRenderer.invoke('app:confirm-exit'),
   onCloseRequested: (cb) => {
     const handler = () => cb();

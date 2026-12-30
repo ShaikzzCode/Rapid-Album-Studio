@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderOutput,
   Image as ImageIcon,
+  Lock,
   RefreshCw,
   Sparkles,
   X,
@@ -27,6 +28,7 @@ interface AutoAlbumModalProps {
   open: boolean;
   photos: PhotoItem[];
   photoFolderName: string | null;
+  photoFolderPath?: string | null;
   loadedLayouts: PsdTemplateItem[];
   backgroundAssets: StudioAsset[];
   hasSettingsBgPath: boolean;
@@ -55,6 +57,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
   open,
   photos,
   photoFolderName,
+  photoFolderPath,
   loadedLayouts,
   backgroundAssets,
   hasSettingsBgPath,
@@ -68,17 +71,8 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
   const [sheetCount, setSheetCount] = useState<number>(30);
   const [widthInches, setWidthInches] = useState<number>(36);
   const [heightInches, setHeightInches] = useState<number>(12);
-  const [dpi, setDpi] = useState<number>(300);
+  const FIXED_AUTO_DPI = 250;
   const [saveBgToSettings, setSaveBgToSettings] = useState<boolean>(true);
-  const [outputDir, setOutputDir] = useState<string>(() => {
-    try {
-      return localStorage.getItem(OUTPUT_DIR_KEY) || '';
-    } catch {
-      return '';
-    }
-  });
-  const [outputDirLabel, setOutputDirLabel] = useState<string>('');
-  const webDirHandleRef = useRef<FileSystemDirectoryHandle | null>(null);
   const [downloadZipInWeb, setDownloadZipInWeb] = useState<boolean>(false);
 
   const [plans, setPlans] = useState<AutoSheetPlan[]>([]);
@@ -118,48 +112,11 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
 
   if (!open) return null;
 
-  const isElectronSave = Boolean(window.rapidElectron?.saveBinary && window.rapidElectron?.openFolderDialog);
-
-  const handlePickOutputFolder = async () => {
-    if (window.rapidElectron?.openFolderDialog) {
-      const picked = await window.rapidElectron.openFolderDialog({
-        title: 'Select Output Folder for PSDs & Jpgs (250 DPI)',
-        memoryKey: 'auto-album-output',
-        defaultPath: outputDir || undefined,
-      });
-      if (picked) {
-        setOutputDir(picked);
-        setOutputDirLabel(picked);
-        webDirHandleRef.current = null;
-        try {
-          localStorage.setItem(OUTPUT_DIR_KEY, picked);
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-
-    // Web preview: prefer File System Access API showDirectoryPicker
-    const w = window as Window & {
-      showDirectoryPicker?: (opts?: { mode?: string }) => Promise<FileSystemDirectoryHandle>;
-    };
-    if (typeof w.showDirectoryPicker === 'function') {
-      try {
-        const handle = await w.showDirectoryPicker({ mode: 'readwrite' });
-        webDirHandleRef.current = handle;
-        setOutputDirLabel(`${handle.name} (browser folder)`);
-        setDownloadZipInWeb(false);
-        return;
-      } catch {
-        // user canceled
-        return;
-      }
-    }
-
-    setDownloadZipInWeb(true);
-    setOutputDirLabel('Download as RapidAlbum_Sheets.zip');
-  };
+  const isElectronSave = Boolean(window.rapidElectron?.saveBinary);
+  const autoOutputDir = photoFolderPath?.trim()
+    ? joinPath(photoFolderPath.trim(), 'Rapid Work')
+    : '';
+  const autoJpgsDir = autoOutputDir ? joinPath(autoOutputDir, 'Jpgs') : '';
 
   const buildFreshPlan = (): AutoSheetPlan[] => {
     const safeSheets = Math.max(1, Math.min(200, Math.round(sheetCount) || 1));
@@ -181,23 +138,13 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
     if (targetPlans.length === 0) return;
     setIsGenerating(true);
     setGenProgress({ done: 0, total: targetPlans.length, label: 'Preparing sheets…' });
-    const spec = buildSpecFromSize(widthInches, heightInches, dpi);
+    const spec = buildSpecFromSize(widthInches, heightInches, FIXED_AUTO_DPI);
     const created: AlbumSheet[] = [];
     const usedIds = new Set<string>();
 
-    const shouldElectronWrite = isElectronSave && Boolean(outputDir.trim());
-    const shouldWebHandleWrite = Boolean(webDirHandleRef.current);
-    const shouldWebZip = !shouldElectronWrite && !shouldWebHandleWrite && downloadZipInWeb;
+    const shouldElectronWrite = isElectronSave && Boolean(autoOutputDir);
+    const shouldWebZip = !shouldElectronWrite && downloadZipInWeb;
     const zip = shouldWebZip ? new JSZip() : null;
-
-    let webJpgsSubdir: FileSystemDirectoryHandle | null = null;
-    if (shouldWebHandleWrite && webDirHandleRef.current) {
-      try {
-        webJpgsSubdir = await webDirHandleRef.current.getDirectoryHandle('Jpgs', { create: true });
-      } catch {
-        webJpgsSubdir = null;
-      }
-    }
 
     try {
       for (let i = 0; i < targetPlans.length; i++) {
@@ -217,8 +164,8 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           clipAsSmartObject
         );
 
-        // Save PSD + automatic 250 DPI JPG inside Jpgs/ subfolder when output folder/ZIP requested
-        if (shouldElectronWrite || shouldWebHandleWrite || zip) {
+        // Save PSD into <ImagesFolder>\Rapid Work\ + 250 DPI JPG into <ImagesFolder>\Rapid Work\Jpgs\
+        if (shouldElectronWrite || zip) {
           setGenProgress({
             done: i,
             total: targetPlans.length,
@@ -228,35 +175,16 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           const jpgBytes = await buildSheetJpgBytes(built, 250, 0.93);
 
           if (shouldElectronWrite && window.rapidElectron?.saveBinary) {
-            const cleanOut = outputDir.trim();
-            const psdPath = joinPath(cleanOut, `${fileBase}.psd`);
-            const jpgPath = joinPath(cleanOut, 'Jpgs', `${fileBase}.jpg`);
+            const psdPath = joinPath(autoOutputDir, `${fileBase}.psd`);
+            const jpgPath = joinPath(autoJpgsDir, `${fileBase}.jpg`);
             await window.rapidElectron.saveBinary(psdPath, psdBuffer);
             await window.rapidElectron.saveBinary(jpgPath, jpgBytes);
             built.filePath = psdPath;
             built.savedAt = Date.now();
             built.isDirty = false;
-          } else if (shouldWebHandleWrite && webDirHandleRef.current) {
-            const psdHandle = await webDirHandleRef.current.getFileHandle(`${fileBase}.psd`, {
-              create: true,
-            });
-            const psdWritable = await psdHandle.createWritable();
-            await psdWritable.write(psdBuffer);
-            await psdWritable.close();
-
-            if (webJpgsSubdir) {
-              const jpgHandle = await webJpgsSubdir.getFileHandle(`${fileBase}.jpg`, {
-                create: true,
-              });
-              const jpgWritable = await jpgHandle.createWritable();
-              await jpgWritable.write(new Uint8Array(jpgBytes));
-              await jpgWritable.close();
-            }
-            built.savedAt = Date.now();
-            built.isDirty = false;
           } else if (zip) {
-            zip.file(`${fileBase}.psd`, psdBuffer);
-            zip.file(`Jpgs/${fileBase}.jpg`, jpgBytes);
+            zip.file(`Rapid Work/${fileBase}.psd`, psdBuffer);
+            zip.file(`Rapid Work/Jpgs/${fileBase}.jpg`, jpgBytes);
             built.savedAt = Date.now();
             built.isDirty = false;
           }
@@ -270,6 +198,8 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           total: targetPlans.length,
           label: `Completed ${i + 1} of ${targetPlans.length}`,
         });
+        // Yield to UI thread so app stays responsive while generating large albums
+        await new Promise<void>((r) => setTimeout(r, 0));
       }
 
       if (zip) {
@@ -288,9 +218,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
       }
 
       const savedDir = shouldElectronWrite
-        ? outputDir.trim()
-        : shouldWebHandleWrite && webDirHandleRef.current
-        ? webDirHandleRef.current.name
+        ? autoOutputDir
         : zip
         ? 'RapidAlbum_Sheets.zip'
         : null;
@@ -486,8 +414,13 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
     );
   };
 
-  const displayOutputText =
-    outputDirLabel || outputDir || (downloadZipInWeb ? 'RapidAlbum_Sheets.zip' : 'Not set (workspace tabs only)');
+  const displayOutputText = autoOutputDir
+    ? autoOutputDir
+    : photoFolderName
+    ? `${photoFolderName}\\Rapid Work`
+    : downloadZipInWeb
+    ? 'RapidAlbum_Sheets.zip'
+    : 'Auto-created inside loaded Images folder (Rapid Work)';
 
   return (
     <div className="fixed inset-0 z-[920] flex items-center justify-center bg-black/70 backdrop-blur-[2px] p-4">
@@ -637,28 +570,24 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[12px] font-semibold text-white">
-                    Output Save Folder
+                    Auto Output Path (Rapid Work)
                   </div>
                   <div
-                    className="text-[10.5px] text-zinc-400 mt-0.5 truncate"
+                    className="text-[10.5px] text-emerald-300 mt-0.5 truncate font-mono-tabular"
                     title={displayOutputText}
                   >
                     {displayOutputText}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handlePickOutputFolder()}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-white/10 hover:bg-white/15 border border-white/15 text-zinc-100 text-[11.5px] font-medium shrink-0 transition-colors"
-                >
-                  <FolderOutput className="w-3.5 h-3.5 text-[#E5A93C]" />
-                  Choose Folder
-                </button>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10.5px] font-medium shrink-0">
+                  <FolderOutput className="w-3 h-3" />
+                  Auto
+                </span>
               </div>
               <p className="text-[10px] text-zinc-400 mt-2">
-                Saves <code className="font-mono-tabular text-zinc-200">Sheet_01.psd</code>, … in the selected folder and auto-creates a{' '}
-                <code className="font-mono-tabular text-zinc-200">Jpgs\</code> subfolder with{' '}
-                <strong className="text-zinc-200">250 DPI</strong> JPGs.
+                Automatically saves PSDs in <code className="font-mono-tabular text-zinc-200">&lt;ImagesFolder&gt;\Rapid Work\</code> and{' '}
+                <strong className="text-zinc-200">250 DPI</strong> JPGs in{' '}
+                <code className="font-mono-tabular text-zinc-200">&lt;ImagesFolder&gt;\Rapid Work\Jpgs\</code>.
               </p>
               {!isElectronSave && (
                 <label className="mt-2 flex items-center gap-2 text-[10.5px] text-zinc-300 cursor-pointer">
@@ -668,7 +597,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
                     onChange={(e) => setDownloadZipInWeb(e.target.checked)}
                     className="accent-[#E5A93C]"
                   />
-                  Web fallback: Download all PSDs + 250 DPI Jpgs as ZIP
+                  Web fallback: Download Rapid Work + Jpgs (250 DPI) as ZIP
                 </label>
               )}
             </div>
@@ -713,17 +642,18 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
                 />
               </label>
               <label className="col-span-1 block">
-                <span className="text-[10.5px] text-zinc-400 block mb-1">DPI</span>
+                <span className="text-[10.5px] text-zinc-400 flex items-center gap-1 mb-1">
+                  DPI
+                  <Lock className="w-2.5 h-2.5 text-[#E5A93C]" />
+                </span>
                 <input
                   type="number"
-                  min={72}
-                  max={600}
-                  step="10"
-                  value={dpi}
-                  onChange={(e) =>
-                    setDpi(Math.max(72, Math.min(600, Number(e.target.value) || 300)))
-                  }
-                  className="w-full px-2.5 py-1.5 text-[12px] font-mono-tabular bg-[#121216] border border-white/15 rounded text-white focus:outline-none focus:border-[#E5A93C]"
+                  value={FIXED_AUTO_DPI}
+                  readOnly
+                  disabled
+                  aria-readonly="true"
+                  title="Fixed at 250 DPI (not editable)"
+                  className="w-full px-2.5 py-1.5 text-[12px] font-mono-tabular bg-[#0e0e12] border border-white/10 rounded text-zinc-400 cursor-not-allowed select-none"
                 />
               </label>
             </div>
@@ -743,20 +673,9 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           <div className="flex-1 min-h-0 flex flex-col">
             <div className="px-4 py-2 bg-[#16161b] border-b border-white/10 flex items-center justify-between gap-3 text-[11px]">
               <span className="text-zinc-400 truncate">
-                Output: <strong className="text-zinc-200">{displayOutputText}</strong>
-                {(outputDir || webDirHandleRef.current || downloadZipInWeb) && (
-                  <span className="ml-2 text-emerald-300">(PSDs + Jpgs\ @ 250 DPI)</span>
-                )}
+                Auto Output: <strong className="text-emerald-300 font-mono-tabular">{displayOutputText}</strong>
+                <span className="ml-2 text-zinc-300">(PSDs + Jpgs\ @ 250 DPI)</span>
               </span>
-              <button
-                type="button"
-                disabled={isGenerating}
-                onClick={() => void handlePickOutputFolder()}
-                className="flex items-center gap-1 px-2.5 py-1 rounded border border-white/15 bg-white/5 hover:bg-white/10 text-zinc-200 shrink-0"
-              >
-                <FolderOutput className="w-3 h-3 text-[#E5A93C]" />
-                Change Folder
-              </button>
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 bg-[#111114]">
               {plans.map((plan) => (

@@ -7,33 +7,26 @@ import {
   CircleDashed,
   Eraser,
   Grid,
-  Heart,
-  Hexagon,
   Lasso,
-  Minus,
   MousePointer2,
   Pentagon,
   Ruler,
   ScanSearch,
   Sparkles,
   Square,
-  Triangle,
   Type,
   Wand2,
-  Circle,
   ZoomIn,
 } from 'lucide-react';
-import { ShapeKind, ToolMode } from '../types/album';
+import { ToolMode } from '../types/album';
 
 interface LeftToolRailProps {
   tool: ToolMode;
-  shapeKind?: ShapeKind;
   showGuides: boolean;
   showRulers: boolean;
   foregroundColor: string;
   backgroundColor: string;
   onSelectTool: (tool: ToolMode) => void;
-  onSelectShapeKind?: (kind: ShapeKind) => void;
   onChangeForegroundColor: (color: string) => void;
   onChangeBackgroundColor: (color: string) => void;
   onSwapColors: () => void;
@@ -56,13 +49,11 @@ const FlyoutCorner = () => (
 
 export const LeftToolRail: React.FC<LeftToolRailProps> = ({
   tool,
-  shapeKind = 'rounded_rect',
   showGuides,
   showRulers,
   foregroundColor,
   backgroundColor,
   onSelectTool,
-  onSelectShapeKind,
   onChangeForegroundColor,
   onChangeBackgroundColor,
   onSwapColors,
@@ -74,7 +65,7 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
 }) => {
   const fgInputRef = useRef<HTMLInputElement>(null);
   const bgInputRef = useRef<HTMLInputElement>(null);
-  const [openFlyout, setOpenFlyout] = useState<'m' | 'l' | 'w' | 'j' | 'u' | null>(null);
+  const [openFlyout, setOpenFlyout] = useState<'m' | 'l' | 'w' | 'j' | null>(null);
   const isWTool =
     tool === 'object_select' || tool === 'quick_select' || tool === 'magic_wand';
 
@@ -84,23 +75,6 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
         ? 'bg-[#4B4B4B] text-white ring-1 ring-white/20'
         : 'text-zinc-400 hover:text-zinc-100 hover:bg-[#3C3C3C]'
     }`;
-
-  const renderShapeIcon = () => {
-    switch (shapeKind) {
-      case 'ellipse':
-        return <Circle className="w-[14px] h-[14px]" />;
-      case 'triangle':
-        return <Triangle className="w-[14px] h-[14px]" />;
-      case 'polygon':
-        return <Hexagon className="w-[14px] h-[14px]" />;
-      case 'line':
-        return <Minus className="w-[14px] h-[14px] -rotate-45" />;
-      case 'heart':
-        return <Heart className="w-[14px] h-[14px]" />;
-      default:
-        return <Square className="w-[14px] h-[14px]" />;
-    }
-  };
 
   const flyoutBox = (
     items: Array<{ label: string; key: string; active: boolean; onClick: () => void }>
@@ -313,45 +287,6 @@ export const LeftToolRail: React.FC<LeftToolRailProps> = ({
       >
         <Type className="w-[14px] h-[14px]" />
       </button>
-
-      {/* Shape Tool Suite (U) */}
-      <div className="relative">
-        <button
-          onClick={() => onSelectTool('shape')}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            setOpenFlyout(openFlyout === 'u' ? null : 'u');
-          }}
-          title="Shape Tool (U)"
-          className={btn(tool === 'shape')}
-        >
-          {renderShapeIcon()}
-          <FlyoutCorner />
-        </button>
-        {openFlyout === 'u' &&
-          flyoutBox(
-            (
-              [
-                ['rect', 'Rectangle Tool'],
-                ['rounded_rect', 'Rounded Rectangle'],
-                ['ellipse', 'Ellipse Tool'],
-                ['triangle', 'Triangle Tool'],
-                ['polygon', 'Polygon / Star'],
-                ['line', 'Line Tool'],
-                ['heart', 'Heart Shape'],
-                ['badge', 'Wedding Badge'],
-              ] as const
-            ).map(([k, lbl]) => ({
-              label: lbl,
-              key: 'U',
-              active: tool === 'shape' && shapeKind === k,
-              onClick: () => {
-                onSelectShapeKind?.(k);
-                onSelectTool('shape');
-              },
-            }))
-          )}
-      </div>
 
       <button
         onClick={onAddDecorBox}

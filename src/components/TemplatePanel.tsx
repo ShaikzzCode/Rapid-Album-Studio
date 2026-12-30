@@ -23,6 +23,15 @@ interface TemplatePanelProps {
   onDropLayoutFiles: (files: File[]) => void;
   onSelectTemplate: (template: PsdTemplateItem) => void;
   onInsertLayout: (layout: PsdTemplateItem) => void;
+  canvasSelectionMatch?: {
+    side: 'left' | 'right' | 'center';
+    count: number;
+    portrait: number;
+    landscape: number;
+    big: number;
+    label: string;
+  } | null;
+  onSwapLayoutOnSelectedSide?: (layout: PsdTemplateItem) => void;
 }
 
 function dedupeByName(items: PsdTemplateItem[]): PsdTemplateItem[] {
@@ -124,6 +133,8 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
   onDropLayoutFiles,
   onSelectTemplate,
   onInsertLayout,
+  canvasSelectionMatch,
+  onSwapLayoutOnSelectedSide,
 }) => {
   const [panelTab, setPanelTab] = useState<'templates' | 'layouts'>('templates');
   const [filterMode, setFilterMode] = useState<'match' | 'all'>('match');
@@ -135,15 +146,63 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
   const uniqueTemplates = useMemo(() => dedupeByName(templates), [templates]);
   const uniqueLayouts = useMemo(() => dedupeByName(layouts), [layouts]);
 
-  // Auto-detect matching half-sheet layouts when checkbox is enabled and photos are selected
-  const displayedLayouts = useMemo(() => {
-    if (!autoDetectLayouts || totalSelected === 0) return uniqueLayouts;
-    return uniqueLayouts.filter(
+  // Prioritize canvas marquee selection match when user drags a selection box on the canvas!
+  const activeLayoutMatchCount = canvasSelectionMatch
+    ? canvasSelectionMatch.count
+    : totalSelected;
+  const activeLayoutPortrait = canvasSelectionMatch
+    ? canvasSelectionMatch.portrait
+    : selectedPortraitCount;
+  const activeLayoutLandscape = canvasSelectionMatch
+    ? canvasSelectionMatch.landscape
+    : selectedLandscapeCount;
+
+  const { displayedLayouts, matchedLayoutIds } = useMemo(() => {
+    const matchedIds = new Set<string>();
+    if (canvasSelectionMatch && canvasSelectionMatch.count > 0) {
+      const exact: PsdTemplateItem[] = [];
+      const countOnly: PsdTemplateItem[] = [];
+      const rest: PsdTemplateItem[] = [];
+      for (const l of uniqueLayouts) {
+        const lTotal = l.portraitCount + l.landscapeCount;
+        if (
+          lTotal === canvasSelectionMatch.count &&
+          l.portraitCount === canvasSelectionMatch.portrait &&
+          l.landscapeCount === canvasSelectionMatch.landscape
+        ) {
+          exact.push(l);
+          matchedIds.add(l.id);
+        } else if (lTotal === canvasSelectionMatch.count) {
+          countOnly.push(l);
+          matchedIds.add(l.id);
+        } else {
+          rest.push(l);
+        }
+      }
+      return {
+        displayedLayouts: [...exact, ...countOnly, ...rest],
+        matchedLayoutIds: matchedIds,
+      };
+    }
+
+    if (!autoDetectLayouts || totalSelected === 0) {
+      return { displayedLayouts: uniqueLayouts, matchedLayoutIds: matchedIds };
+    }
+    const filtered = uniqueLayouts.filter(
       (l) =>
         l.portraitCount === selectedPortraitCount &&
         l.landscapeCount === selectedLandscapeCount
     );
-  }, [uniqueLayouts, autoDetectLayouts, totalSelected, selectedPortraitCount, selectedLandscapeCount]);
+    filtered.forEach((l) => matchedIds.add(l.id));
+    return { displayedLayouts: filtered, matchedLayoutIds: matchedIds };
+  }, [
+    uniqueLayouts,
+    autoDetectLayouts,
+    totalSelected,
+    selectedPortraitCount,
+    selectedLandscapeCount,
+    canvasSelectionMatch,
+  ]);
 
   // STRICT matching: ONLY show PSDs where Portrait count AND Landscape count both match EXACTLY!
   const { displayed, exactCount } = useMemo(() => {
@@ -251,6 +310,11 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
           >
             <LayoutGrid className="w-3.5 h-3.5 text-[#E5A93C]" />
             Layouts
+            {canvasSelectionMatch && matchedLayoutIds.size > 0 && (
+              <span className="ml-0.5 px-1.5 py-0 rounded-sm bg-emerald-500/20 text-emerald-300 text-[9px] font-mono-tabular">
+                {matchedLayoutIds.size}
+              </span>
+            )}
           </button>
         </div>
 
@@ -326,11 +390,18 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
       ) : (
         <div className="px-3 py-1.5 bg-[#141416] border-b border-white/6 shrink-0 space-y-1">
           <div className="flex items-center justify-between text-[10px]">
-            <span className="text-zinc-400 font-medium">Place as Layers:</span>
+            <span className="text-zinc-400 font-medium">
+              {canvasSelectionMatch ? 'Swap Selected Side:' : 'Place as Layers:'}
+            </span>
             <span className="text-[9px] font-mono-tabular text-zinc-500 truncate max-w-[130px]">
               {layoutsFolderName || `${uniqueLayouts.length} layouts`}
             </span>
           </div>
+          {canvasSelectionMatch && (
+            <div className="px-2 py-1 rounded bg-emerald-500/15 border border-emerald-500/35 text-[9.5px] text-emerald-200 font-medium truncate">
+              Matched: {canvasSelectionMatch.label} ({canvasSelectionMatch.side.toUpperCase()}) · Click layout to swap &amp; re-clip
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-200">
             <div className="flex items-center gap-3">
               {(
@@ -449,15 +520,25 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-2">
-            {displayedLayouts.map((layout) =>
-              renderThumbCard(
+            {displayedLayouts.map((layout) => {
+              const isMatched = matchedLayoutIds.has(layout.id);
+              const handleClick = () => {
+                if (canvasSelectionMatch && onSwapLayoutOnSelectedSide) {
+                  onSwapLayoutOnSelectedSide(layout);
+                } else {
+                  onInsertLayout(layout);
+                }
+              };
+              return renderThumbCard(
                 layout,
                 false,
-                autoDetectLayouts && totalSelected > 0 ? 'exact' : 'none',
-                () => onInsertLayout(layout),
+                isMatched && (canvasSelectionMatch || (autoDetectLayouts && activeLayoutMatchCount > 0))
+                  ? 'exact'
+                  : 'none',
+                handleClick,
                 'aspect-[3/2]'
-              )
-            )}
+              );
+            })}
           </div>
         )}
       </div>

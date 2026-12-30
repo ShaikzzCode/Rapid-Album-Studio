@@ -1155,7 +1155,8 @@ export async function loadLayoutPsdAsLayers(
   layout: PsdTemplateItem,
   targetW: number,
   targetH: number,
-  placement: LayoutPlacement
+  placement: LayoutPlacement,
+  customZoneRect?: { x: number; y: number; width: number; height: number }
 ): Promise<AlbumLayer[]> {
   let buffer: ArrayBuffer;
   if (layout.source === 'server' && layout.fileUrl) {
@@ -1180,15 +1181,18 @@ export async function loadLayoutPsdAsLayers(
 
   const psdW = psd.width || targetW / 2;
   const psdH = psd.height || targetH;
-  const zoneW = placement === 'center' ? targetW : targetW / 2;
-  const zoneX = placement === 'right' ? targetW / 2 : 0;
+  const zoneX = customZoneRect ? customZoneRect.x : placement === 'right' ? targetW / 2 : 0;
+  const zoneY = customZoneRect ? customZoneRect.y : 0;
+  const zoneW = customZoneRect ? Math.max(20, customZoneRect.width) : placement === 'center' ? targetW : targetW / 2;
+  const zoneH = customZoneRect ? Math.max(20, customZoneRect.height) : targetH;
 
   // Fit layout proportionally inside the target zone while preserving aspect ratio
-  const scale = Math.min((zoneW * 0.96) / psdW, (targetH * 0.96) / psdH);
+  const padFactor = customZoneRect ? 1.0 : 0.96;
+  const scale = Math.min((zoneW * padFactor) / psdW, (zoneH * padFactor) / psdH);
   const drawW = psdW * scale;
   const drawH = psdH * scale;
   const offsetX = zoneX + (zoneW - drawW) / 2;
-  const offsetY = (targetH - drawH) / 2;
+  const offsetY = zoneY + (zoneH - drawH) / 2;
 
   const groupLabel = `${layout.name.replace(/\.psd$/i, '')} (${
     placement === 'left' ? 'Left' : placement === 'right' ? 'Right' : 'Center'
@@ -4063,41 +4067,15 @@ export async function buildSheetJpgBytes(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, w, h);
 
-  for (const layer of sheet.layers) {
-    if (!layer.visible) continue;
-    const left = layer.x * scaleX;
-    const top = layer.y * scaleY;
-    const lw = layer.width * scaleX;
-    const lh = layer.height * scaleY;
-    const radius = (layer.cornerRadius || 0) * avgScale;
-
-    if (layer.type === 'background') {
-      ctx.save();
-      ctx.globalAlpha = layer.opacity / 100;
-      ctx.fillStyle = layer.bgColor || '#ffffff';
-      ctx.fillRect(0, 0, w, h);
-      if (layer.bgImageSrc) {
-        const bgImg = await loadImage(layer.bgImageSrc);
-        if (bgImg) {
-          const r = computeFittedImageRect(bgImg.naturalWidth, bgImg.naturalHeight, w, h, 'cover');
-          ctx.drawImage(bgImg, r.offsetX, r.offsetY, r.drawW, r.drawH);
-        }
-      }
-      ctx.restore();
-      continue;
-    }
-
-    if (layer.type === 'brush' && layer.brushStrokes) {
-      ctx.save();
-      ctx.globalAlpha = layer.opacity / 100;
-      ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
-      renderBrushStrokesToContext(ctx, layer.brushStrokes, scaleX, scaleY);
-      ctx.restore();
-      continue;
-    }
-
-    // Composite layer onto isolated full-res offscreen canvas so non-destructive Layer Masks
-    // (e.g. AUTO REMOVE BG @imgly mask + brush strokes) apply identically to the main workspace!
+  // Helper: render a single layer into an isolated offscreen canvas sized strictly to (lw, lh)
+  const renderLayerToOffscreen = async (
+    layer: AlbumLayer,
+    lw: number,
+    lh: number,
+    left: number,
+    top: number,
+    radius: number
+  ): Promise<{ canvas: HTMLCanvasElement; drew: boolean }> => {
     const tmpLayer = document.createElement('canvas');
     tmpLayer.width = Math.max(2, Math.round(lw));
     tmpLayer.height = Math.max(2, Math.round(lh));
@@ -4226,38 +4204,318 @@ export async function buildSheetJpgBytes(
 
     if (drew) {
       await applyLayerMaskToCanvas(lCtx, tmpLayer.width, tmpLayer.height, layer, scaleX, scaleY);
+    }
+    return { canvas: tmpLayer, drew };
+  };
+
+  // Helper: render a base layer's pure alpha silhouette (in sheet coordinates) onto a target mask canvas
+  const renderBaseMaskSilhouette = async (
+    base: AlbumLayer,
+    maskCtx: CanvasRenderingContext2D,
+    offX: number,
+    offY: number
+  ): Promise<boolean> => {
+    maskCtx.save();
+    maskCtx.translate(-offX, -offY);
+
+    if (base.type === 'brush' && base.brushStrokes?.length) {
+      renderBrushStrokesToContext(maskCtx, base.brushStrokes, scaleX, scaleY);
+      maskCtx.restore();
+      return true;
+    }
+
+    const left = base.x * scaleX;
+    const top = base.y * scaleY;
+    const lw = Math.max(2, base.width * scaleX);
+    const lh = Math.max(2, base.height * scaleY);
+    const radius = (base.cornerRadius || 0) * avgScale;
+
+    // Resolve explicit alpha mask source (matches CanvasEditor baseMaskStyle precedence)
+    const explicitMaskSrc =
+      base.maskUrl ||
+      (base.originalShapeSrc && (!base.isShapeLayer || !base.shapeModified)
+        ? base.originalShapeSrc
+        : base.type === 'image' && base.imageSrc
+        ? base.pfixPreviewSrc || base.imageSrc
+        : undefined);
+
+    const tmpMask = document.createElement('canvas');
+    tmpMask.width = Math.max(2, Math.round(lw));
+    tmpMask.height = Math.max(2, Math.round(lh));
+    const tmCtx = tmpMask.getContext('2d')!;
+    let built = false;
+
+    if (explicitMaskSrc) {
+      const mImg = await loadImage(explicitMaskSrc);
+      if (mImg) {
+        if (base.type === 'image') {
+          const crop = base.imageCrop;
+          const r = computeFittedImageRect(
+            mImg.naturalWidth || tmpMask.width,
+            mImg.naturalHeight || tmpMask.height,
+            tmpMask.width,
+            tmpMask.height,
+            crop?.fitMode || 'contain',
+            crop?.scale ?? 1,
+            crop?.panX ?? 0,
+            crop?.panY ?? 0
+          );
+          tmCtx.save();
+          if (!base.maskUrl && (radius > 0 || base.maskShape !== 'none')) {
+            traceMaskPath(tmCtx, tmpMask.width, tmpMask.height, base.maskShape, radius);
+            tmCtx.clip();
+          }
+          tmCtx.translate(r.offsetX + r.drawW / 2, r.offsetY + r.drawH / 2);
+          tmCtx.scale(base.flipX ? -1 : 1, base.flipY ? -1 : 1);
+          tmCtx.drawImage(mImg, -r.drawW / 2, -r.drawH / 2, r.drawW, r.drawH);
+          tmCtx.restore();
+          if (base.maskUrl) {
+            const lm = await loadImage(base.maskUrl);
+            if (lm) {
+              tmCtx.save();
+              tmCtx.globalCompositeOperation = 'destination-in';
+              tmCtx.drawImage(lm, 0, 0, tmpMask.width, tmpMask.height);
+              tmCtx.restore();
+            }
+          }
+        } else {
+          tmCtx.drawImage(mImg, 0, 0, tmpMask.width, tmpMask.height);
+        }
+        built = true;
+      }
+    }
+
+    if (!built && base.type === 'text') {
+      const txtCanvas = renderTextCanvas(base, scaleX, scaleY);
+      tmCtx.drawImage(txtCanvas, 0, 0, tmpMask.width, tmpMask.height);
+      built = true;
+    }
+
+    if (!built) {
+      traceMaskPath(tmCtx, tmpMask.width, tmpMask.height, base.maskShape, radius);
+      tmCtx.fillStyle = '#000000';
+      tmCtx.fill();
+      built = true;
+    }
+
+    await applyLayerMaskToCanvas(tmCtx, tmpMask.width, tmpMask.height, base, scaleX, scaleY);
+
+    maskCtx.translate(left + lw / 2, top + lh / 2);
+    maskCtx.rotate(((base.rotation || 0) * Math.PI) / 180);
+    maskCtx.drawImage(tmpMask, -lw / 2, -lh / 2, lw, lh);
+    maskCtx.restore();
+
+    tmpMask.width = 0;
+    tmpMask.height = 0;
+    return built;
+  };
+
+  // Group each non-clipped base layer with consecutive visible clipped children above it
+  const drawGroups: Array<{ base: AlbumLayer; clippedChildren: AlbumLayer[] }> = [];
+  for (let i = 0; i < sheet.layers.length; i++) {
+    const layer = sheet.layers[i];
+    if (layer.type === 'background') {
+      if (layer.visible) drawGroups.push({ base: layer, clippedChildren: [] });
+      continue;
+    }
+    if (layer.isClippingMask) {
+      // Attach to previous base layer if one exists and is not background
+      const prevGroup = drawGroups[drawGroups.length - 1];
+      if (prevGroup && prevGroup.base.type !== 'background') {
+        if (layer.visible) {
+          prevGroup.clippedChildren.push(layer);
+        }
+        continue;
+      }
+      // Orphan clipped layer: render standalone if visible
+      if (layer.visible) drawGroups.push({ base: layer, clippedChildren: [] });
+      continue;
+    }
+    if (!layer.visible) {
+      // Base is hidden: skip any clipped layers attached directly to this hidden base
+      while (i + 1 < sheet.layers.length && sheet.layers[i + 1].isClippingMask) {
+        i++;
+      }
+      continue;
+    }
+    drawGroups.push({ base: layer, clippedChildren: [] });
+  }
+
+  for (const group of drawGroups) {
+    const layer = group.base;
+    const left = layer.x * scaleX;
+    const top = layer.y * scaleY;
+    const lw = layer.width * scaleX;
+    const lh = layer.height * scaleY;
+    const radius = (layer.cornerRadius || 0) * avgScale;
+
+    if (layer.type === 'background') {
+      ctx.save();
+      ctx.globalAlpha = layer.opacity / 100;
+      ctx.fillStyle = layer.bgColor || '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      if (layer.bgImageSrc) {
+        const bgImg = await loadImage(layer.bgImageSrc);
+        if (bgImg) {
+          const r = computeFittedImageRect(bgImg.naturalWidth, bgImg.naturalHeight, w, h, 'cover');
+          ctx.drawImage(bgImg, r.offsetX, r.offsetY, r.drawW, r.drawH);
+        }
+      }
+      ctx.restore();
+      continue;
+    }
+
+    // 1. Draw the base layer normally onto main canvas
+    if (layer.type === 'brush' && layer.brushStrokes) {
       ctx.save();
       ctx.globalAlpha = layer.opacity / 100;
       ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
-      const hsFilterJpg = hueSatToCssFilter(layer.hueSat);
-      if (hsFilterJpg) ctx.filter = hsFilterJpg;
-      ctx.translate(left + lw / 2, top + lh / 2);
-      ctx.rotate((layer.rotation * Math.PI) / 180);
-
-      if (layer.shadow.enabled) {
-        ctx.shadowColor = layer.shadow.color;
-        ctx.shadowBlur = layer.shadow.blur * avgScale;
-        ctx.shadowOffsetX = layer.shadow.offsetX * avgScale;
-        ctx.shadowOffsetY = layer.shadow.offsetY * avgScale;
-      }
-      ctx.drawImage(tmpLayer, -lw / 2, -lh / 2, lw, lh);
-      ctx.filter = 'none';
-
-      if (layer.type === 'clip_box' && layer.stroke.enabled) {
+      renderBrushStrokesToContext(ctx, layer.brushStrokes, scaleX, scaleY);
+      ctx.restore();
+    } else {
+      const { canvas: tmpLayer, drew } = await renderLayerToOffscreen(
+        layer,
+        lw,
+        lh,
+        left,
+        top,
+        radius
+      );
+      if (drew) {
         ctx.save();
-        ctx.shadowColor = 'transparent';
-        ctx.translate(-lw / 2, -lh / 2);
-        traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
-        ctx.lineWidth = layer.stroke.width * avgScale;
-        ctx.strokeStyle = layer.stroke.color;
-        ctx.stroke();
+        ctx.globalAlpha = layer.opacity / 100;
+        ctx.globalCompositeOperation = blendModeToComposite(layer.blendMode);
+        const hsFilterJpg = hueSatToCssFilter(layer.hueSat);
+        if (hsFilterJpg) ctx.filter = hsFilterJpg;
+        ctx.translate(left + lw / 2, top + lh / 2);
+        ctx.rotate((layer.rotation * Math.PI) / 180);
+
+        if (layer.shadow.enabled) {
+          ctx.shadowColor = layer.shadow.color;
+          ctx.shadowBlur = layer.shadow.blur * avgScale;
+          ctx.shadowOffsetX = layer.shadow.offsetX * avgScale;
+          ctx.shadowOffsetY = layer.shadow.offsetY * avgScale;
+        }
+        ctx.drawImage(tmpLayer, -lw / 2, -lh / 2, lw, lh);
+        ctx.filter = 'none';
+
+        if (layer.type === 'clip_box' && layer.stroke.enabled) {
+          ctx.save();
+          ctx.shadowColor = 'transparent';
+          ctx.translate(-lw / 2, -lh / 2);
+          traceMaskPath(ctx, lw, lh, layer.maskShape, radius);
+          ctx.lineWidth = layer.stroke.width * avgScale;
+          ctx.strokeStyle = layer.stroke.color;
+          ctx.stroke();
+          ctx.restore();
+        }
         ctx.restore();
       }
-      ctx.restore();
+      tmpLayer.width = 0;
+      tmpLayer.height = 0;
     }
 
-    tmpLayer.width = 0;
-    tmpLayer.height = 0;
+    // 2. If this base layer has clipped child layers, mask every child strictly to the base alpha silhouette
+    if (group.clippedChildren.length > 0) {
+      let bx0 = 0;
+      let by0 = 0;
+      let bx1 = w;
+      let by1 = h;
+
+      if (layer.type !== 'brush') {
+        const rotRad = ((layer.rotation || 0) * Math.PI) / 180;
+        const cx = left + lw / 2;
+        const cy = top + lh / 2;
+        const hw = lw / 2;
+        const hh = lh / 2;
+        const cosR = Math.abs(Math.cos(rotRad));
+        const sinR = Math.abs(Math.sin(rotRad));
+        const aabbW = hw * cosR + hh * sinR;
+        const aabbH = hw * sinR + hh * cosR;
+        bx0 = Math.max(0, Math.floor(cx - aabbW) - 4);
+        by0 = Math.max(0, Math.floor(cy - aabbH) - 4);
+        bx1 = Math.min(w, Math.ceil(cx + aabbW) + 4);
+        by1 = Math.min(h, Math.ceil(cy + aabbH) + 4);
+      }
+
+      const maskW = Math.max(2, bx1 - bx0);
+      const maskH = Math.max(2, by1 - by0);
+      const maskCanvas = document.createElement('canvas');
+      maskCanvas.width = maskW;
+      maskCanvas.height = maskH;
+      const maskCtx = maskCanvas.getContext('2d')!;
+      maskCtx.imageSmoothingEnabled = true;
+      maskCtx.imageSmoothingQuality = 'high';
+
+      const hasMask = await renderBaseMaskSilhouette(layer, maskCtx, bx0, by0);
+      if (hasMask) {
+        for (const child of group.clippedChildren) {
+          const cLeft = child.x * scaleX;
+          const cTop = child.y * scaleY;
+          const cW = child.width * scaleX;
+          const cH = child.height * scaleY;
+          const cRadius = (child.cornerRadius || 0) * avgScale;
+
+          const clipBuf = document.createElement('canvas');
+          clipBuf.width = maskW;
+          clipBuf.height = maskH;
+          const cBufCtx = clipBuf.getContext('2d')!;
+          cBufCtx.imageSmoothingEnabled = true;
+          cBufCtx.imageSmoothingQuality = 'high';
+
+          if (child.type === 'brush' && child.brushStrokes) {
+            cBufCtx.save();
+            cBufCtx.translate(-bx0, -by0);
+            renderBrushStrokesToContext(cBufCtx, child.brushStrokes, scaleX, scaleY);
+            cBufCtx.restore();
+          } else {
+            const { canvas: tmpChild, drew: childDrew } = await renderLayerToOffscreen(
+              child,
+              cW,
+              cH,
+              cLeft,
+              cTop,
+              cRadius
+            );
+            if (!childDrew) {
+              tmpChild.width = 0;
+              tmpChild.height = 0;
+              clipBuf.width = 0;
+              clipBuf.height = 0;
+              continue;
+            }
+            cBufCtx.save();
+            const hsChild = hueSatToCssFilter(child.hueSat);
+            if (hsChild) cBufCtx.filter = hsChild;
+            cBufCtx.translate(cLeft - bx0 + cW / 2, cTop - by0 + cH / 2);
+            cBufCtx.rotate(((child.rotation || 0) * Math.PI) / 180);
+            cBufCtx.drawImage(tmpChild, -cW / 2, -cH / 2, cW, cH);
+            cBufCtx.filter = 'none';
+            cBufCtx.restore();
+            tmpChild.width = 0;
+            tmpChild.height = 0;
+          }
+
+          // Strictly clip child pixels to base layer's exact alpha silhouette
+          cBufCtx.save();
+          cBufCtx.globalCompositeOperation = 'destination-in';
+          cBufCtx.drawImage(maskCanvas, 0, 0);
+          cBufCtx.restore();
+
+          ctx.save();
+          ctx.globalAlpha = child.opacity / 100;
+          ctx.globalCompositeOperation = blendModeToComposite(child.blendMode);
+          ctx.drawImage(clipBuf, bx0, by0);
+          ctx.restore();
+
+          clipBuf.width = 0;
+          clipBuf.height = 0;
+        }
+      }
+
+      maskCanvas.width = 0;
+      maskCanvas.height = 0;
+    }
   }
 
   const jpegBytes = await canvasToJpegWithDpi(canvas, effectiveDpi, quality);

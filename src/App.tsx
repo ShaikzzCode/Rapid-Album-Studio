@@ -56,6 +56,7 @@ import {
 } from './utils/fileSystem';
 import {
   assignPhotosToLayers,
+  buildSheetJpgBytes,
   buildSheetPsdBuffer,
   computeFittedImageRect,
   exportSheetToJpg,
@@ -65,6 +66,8 @@ import {
   renderBrushStrokesToContext,
   renderSheetToDataUrl,
 } from './utils/psdEngine';
+import { Check, Loader2 } from 'lucide-react';
+import { classifyAutoPhoto } from './utils/autoAlbumPlanner';
 import { computeBrushLayerBounds } from './utils/brushEngine';
 import {
   buildLayoutClipBoxes,
@@ -372,9 +375,24 @@ export default function App() {
     docsRef.current = docs;
   }, [docs]);
 
+  const MAX_OPEN_DOCS = 100;
   const sheet = useMemo(
     () => docs.find((d) => d.id === activeDocId) || docs[0] || fallbackSheetRef.current!,
     [docs, activeDocId]
+  );
+
+  const openDocsTabs = useMemo(
+    () =>
+      docs.map((d) => ({
+        id: d.id,
+        title: d.title,
+        isEmpty: isUntouchedBlankSheet(d),
+        isSmartObject: Boolean(d.smartObjectSource),
+        filePath: d.filePath,
+        savedAt: d.savedAt,
+        isDirty: Boolean(d.isDirty),
+      })),
+    [docs]
   );
 
   const setSheet = useCallback((nextOrUpdater: AlbumSheet | ((prev: AlbumSheet) => AlbumSheet)) => {
@@ -532,6 +550,15 @@ export default function App() {
   const [closePromptDocId, setClosePromptDocId] = useState<string | null>(null);
   const [pendingCanvasPsdDrop, setPendingCanvasPsdDrop] = useState<File[] | null>(null);
   const [isPlacingPsdLayers, setIsPlacingPsdLayers] = useState<boolean>(false);
+  const untitledSeqRef = useRef<number>(1);
+  const [isSharingPreview, setIsSharingPreview] = useState<boolean>(false);
+  const [canvasMarqueeIds, setCanvasMarqueeIds] = useState<string[]>([]);
+  const [saveProgress, setSaveProgress] = useState<{
+    label: string;
+    percent: number;
+    done: boolean;
+  } | null>(null);
+  const saveProgressTimerRef = useRef<number | null>(null);
   const copiedLayersRef = useRef<{
     layers: AlbumLayer[];
     sourceDocId: string;
@@ -3812,11 +3839,15 @@ export default function App() {
 
   // Shape Tool Suite (U): creates a crisp clipping-ready vector shape layer sized strictly to drawn bounds
   const handleCreateShapeLayer = useCallback(
-    (rect: { x: number; y: number; width: number; height: number }, opts: ShapeToolOptions) => {
+    (
+      rect: { x: number; y: number; width: number; height: number; rotation?: number },
+      opts: ShapeToolOptions
+    ) => {
       const w = Math.max(8, Math.round(rect.width));
       const h = Math.max(8, Math.round(rect.height));
       const x = Math.round(rect.x);
       const y = Math.round(rect.y);
+      const rotation = typeof rect.rotation === 'number' && Number.isFinite(rect.rotation) ? rect.rotation : 0;
       const imgUrl = renderShapeToDataUrl(w, h, opts);
       if (!imgUrl) return;
       const newId = `shape-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -3829,6 +3860,7 @@ export default function App() {
         width: w,
         height: h,
         ...DEFAULT_LAYER_STYLE,
+        rotation,
         opacity: 100,
         blendMode: 'normal',
         visible: true,
@@ -5298,21 +5330,76 @@ export default function App() {
           const off = layers.some((x) => x.type === 'background') ? 1 : 0;
           layers.splice(off, 0, l);
         } else if (action === 'flip_h') {
-          layers[idx] = { ...l, flipX: !l.flipX };
+          if (l.type === 'brush' && l.brushStrokes?.length) {
+            const b = computeBrushLayerBounds(l.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
+            const cx = b.x + b.width / 2;
+            layers[idx] = {
+              ...l,
+              brushStrokes: l.brushStrokes.map((st) => ({
+                ...st,
+                points: st.points.map((p) => ({ x: 2 * cx - p.x, y: p.y })),
+              })),
+            };
+          } else {
+            layers[idx] = { ...l, flipX: !l.flipX };
+          }
         } else if (action === 'flip_v') {
-          layers[idx] = { ...l, flipY: !l.flipY };
+          if (l.type === 'brush' && l.brushStrokes?.length) {
+            const b = computeBrushLayerBounds(l.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
+            const cy = b.y + b.height / 2;
+            layers[idx] = {
+              ...l,
+              brushStrokes: l.brushStrokes.map((st) => ({
+                ...st,
+                points: st.points.map((p) => ({ x: p.x, y: 2 * cy - p.y })),
+              })),
+            };
+          } else {
+            layers[idx] = { ...l, flipY: !l.flipY };
+          }
         } else if (action === 'rotate_90' && l.type !== 'background') {
           const targets =
             selectedLayerIds.length > 0 && selectedLayerIds.includes(id)
               ? new Set(selectedLayerIds)
               : new Set([id]);
           for (let k = 0; k < layers.length; k++) {
-            if (targets.has(layers[k].id) && layers[k].type !== 'background') {
-              layers[k] = {
-                ...layers[k],
-                rotation: ((layers[k].rotation || 0) + 90) % 360,
-                shapeModified: true,
-              };
+            const targetL = layers[k];
+            if (targets.has(targetL.id) && targetL.type !== 'background') {
+              if (targetL.type === 'brush' && targetL.brushStrokes?.length) {
+                const b = computeBrushLayerBounds(
+                  targetL.brushStrokes,
+                  prev.spec.workWidth,
+                  prev.spec.workHeight
+                );
+                const cx = b.x + b.width / 2;
+                const cy = b.y + b.height / 2;
+                const rotatedStrokes = targetL.brushStrokes.map((st) => ({
+                  ...st,
+                  points: st.points.map((p) => ({
+                    x: cx - (p.y - cy),
+                    y: cy + (p.x - cx),
+                  })),
+                }));
+                const nb = computeBrushLayerBounds(
+                  rotatedStrokes,
+                  prev.spec.workWidth,
+                  prev.spec.workHeight
+                );
+                layers[k] = {
+                  ...targetL,
+                  x: Math.round(nb.x),
+                  y: Math.round(nb.y),
+                  width: Math.max(4, Math.round(nb.width)),
+                  height: Math.max(4, Math.round(nb.height)),
+                  brushStrokes: rotatedStrokes,
+                };
+              } else {
+                layers[k] = {
+                  ...targetL,
+                  rotation: ((targetL.rotation || 0) + 90) % 360,
+                  shapeModified: true,
+                };
+              }
             }
           }
         } else if (action === 'fit_width' && l.clippedPhoto) {
@@ -5594,27 +5681,33 @@ export default function App() {
             ? assignPhotosToLayers(rawLayers, selected, false, clipAsSmartObject)
             : { updatedLayers: rawLayers, usedPhotoIds: [] };
 
-        const docTitle = template.name.replace(/\.psd$/i, '');
+        const hasSelectedPhotos = placed.length > 0;
+        let docTitle = template.name.replace(/\.psd$/i, '');
+        if (hasSelectedPhotos) {
+          docTitle = `Untitled-${untitledSeqRef.current}`;
+          untitledSeqRef.current += 1;
+        }
         const newDoc: AlbumSheet = {
           id: `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           title: docTitle,
-          templateId: template.id,
+          templateId: hasSelectedPhotos ? undefined : template.id,
           spec: sheet.spec,
           layers: updatedLayers,
           guides: psdGuides,
+          filePath: undefined,
+          isDirty: hasSelectedPhotos,
         };
 
-        const existingMatch = docs.find((d) => d.templateId === template.id);
+        const existingMatch = hasSelectedPhotos
+          ? undefined
+          : docs.find((d) => d.templateId === template.id);
         setDocs((prev) => {
           if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return [newDoc];
-          const existingIdx = prev.findIndex((d) => d.templateId === template.id);
-          if (existingIdx !== -1 && placed.length === 0) {
-            return prev;
-          }
-          if (existingIdx !== -1) {
-            const copy = [...prev];
-            copy[existingIdx] = { ...newDoc, id: prev[existingIdx].id };
-            return copy;
+          if (!hasSelectedPhotos) {
+            const existingIdx = prev.findIndex((d) => d.templateId === template.id);
+            if (existingIdx !== -1) {
+              return prev;
+            }
           }
           return [...prev, newDoc];
         });
@@ -5624,6 +5717,7 @@ export default function App() {
         historySnapshotRef.current = null;
         if (psdGuides.length > 0) setShowGuides(true);
         setSelectedLayerIds([]);
+        setCanvasMarqueeIds([]);
         setSelectedClipTarget('slot');
         setCropEditLayerId(null);
         const openedId = existingMatch ? existingMatch.id : newDoc.id;
@@ -5631,8 +5725,8 @@ export default function App() {
           setZoomMode('fit', openedId);
         }
         pushToast(
-          placed.length > 0
-            ? `Opened "${docTitle}" · ${placed.length} matching photos clipped`
+          hasSelectedPhotos
+            ? `Created "${docTitle}" · ${placed.length} matching photos clipped (Ctrl+S to Save As)`
             : `Opened "${docTitle}" untouched (${psdGuides.length} guides)`,
           'success'
         );
@@ -6006,10 +6100,24 @@ export default function App() {
       }
 
       if (newSheets.length > 0) {
-        const lastDoc = newSheets[newSheets.length - 1];
+        const currentNonEmpty =
+          docsRef.current.length === 1 && isUntouchedBlankSheet(docsRef.current[0])
+            ? 0
+            : docsRef.current.length;
+        const allowed = Math.max(0, MAX_OPEN_DOCS - currentNonEmpty);
+        if (allowed === 0) {
+          pushToast(
+            `Maximum ${MAX_OPEN_DOCS} open PSD tabs reached. Please close a tab to open more.`,
+            'warning'
+          );
+          return;
+        }
+        const toAdd = newSheets.slice(0, allowed);
+        const skipped = newSheets.length - toAdd.length;
+        const lastDoc = toAdd[toAdd.length - 1];
         setDocs((prev) => {
-          if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return newSheets;
-          return [...prev, ...newSheets];
+          if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return toAdd;
+          return [...prev, ...toAdd].slice(0, MAX_OPEN_DOCS);
         });
         setActiveDocId(lastDoc.id);
         setHistoryPast([]);
@@ -6020,10 +6128,12 @@ export default function App() {
         setCropEditLayerId(null);
         setZoomMode('fit', lastDoc.id);
         pushToast(
-          newSheets.length === 1
+          skipped > 0
+            ? `Opened ${toAdd.length} files (${skipped} skipped — ${MAX_OPEN_DOCS} tab limit reached)`
+            : toAdd.length === 1
             ? `Opened "${lastDoc.title}" (${lastDoc.spec.workWidth}×${lastDoc.spec.workHeight} px)`
-            : `Opened ${newSheets.length} files in new tabs`,
-          'success'
+            : `Opened ${toAdd.length} files in new tabs`,
+          skipped > 0 ? 'warning' : 'success'
         );
       }
     },
@@ -6094,6 +6204,214 @@ export default function App() {
       sheet.spec.workHeight,
       sheet.spec.workWidth,
     ]
+  );
+
+  // Smart Marquee Selection Analysis (Left/Right side bounding box + photo count & orientation)
+  const canvasSelectionMatch = useMemo(() => {
+    if (canvasMarqueeIds.length === 0 || selectedLayerIds.length === 0) return null;
+    const marqueeSet = new Set(canvasMarqueeIds);
+    const curLayers = sheet.layers;
+    const matchedUnits: Array<{
+      layer: AlbumLayer;
+      orientation: 'portrait' | 'landscape' | 'big';
+    }> = [];
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+
+    for (let i = 0; i < curLayers.length; i++) {
+      const l = curLayers[i];
+      if (!marqueeSet.has(l.id) || l.type === 'background') continue;
+      if (l.x < minX) minX = l.x;
+      if (l.y < minY) minY = l.y;
+      if (l.x + l.width > maxX) maxX = l.x + l.width;
+      if (l.y + l.height > maxY) maxY = l.y + l.height;
+
+      const isBox = l.type === 'clip_box' || l.isClipContainer;
+      const isPhotoImg = l.type === 'image' && Boolean(l.imageSrc) && !l.isShapeLayer;
+      if (!isBox && !isPhotoImg) continue;
+
+      const natW = Math.max(1, l.clippedPhoto?.naturalWidth || l.naturalWidth || l.width);
+      const natH = Math.max(1, l.clippedPhoto?.naturalHeight || l.naturalHeight || l.height);
+      const orient = classifyAutoPhoto({
+        id: l.id,
+        name: l.name,
+        src: '',
+        thumbnailSrc: '',
+        width: natW,
+        height: natH,
+        isPortrait: natH > natW,
+        isHighlight: false,
+        size: 0,
+        lastModified: 0,
+      });
+      matchedUnits.push({ layer: l, orientation: orient });
+    }
+
+    if (matchedUnits.length === 0 || !Number.isFinite(minX)) return null;
+    let portrait = 0,
+      landscape = 0,
+      big = 0;
+    for (const u of matchedUnits) {
+      if (u.orientation === 'big') big++;
+      else if (u.orientation === 'portrait') portrait++;
+      else landscape++;
+    }
+    const centerX = (minX + maxX) / 2;
+    const half = sheet.spec.workWidth / 2;
+    const side: 'left' | 'right' | 'center' =
+      centerX < half * 0.9 ? 'left' : centerX > half * 1.1 ? 'right' : 'center';
+    const parts: string[] = [];
+    if (portrait > 0) parts.push(`${portrait}P`);
+    if (landscape > 0) parts.push(`${landscape}L`);
+    if (big > 0) parts.push(`${big} Big`);
+    return {
+      side,
+      count: matchedUnits.length,
+      portrait,
+      landscape,
+      big,
+      bounds: {
+        x: Math.round(minX),
+        y: Math.round(minY),
+        width: Math.max(40, Math.round(maxX - minX)),
+        height: Math.max(40, Math.round(maxY - minY)),
+      },
+      label: `${matchedUnits.length} Photo${matchedUnits.length === 1 ? '' : 's'}${
+        parts.length ? ` (${parts.join(', ')})` : ''
+      }`,
+    };
+  }, [canvasMarqueeIds, selectedLayerIds.length, sheet.layers, sheet.spec.workWidth]);
+
+  // One-Click Layout Swap with Auto Re-Clip onto the marquee-selected side
+  const handleSwapLayoutOnSelectedSide = useCallback(
+    async (layout: PsdTemplateItem) => {
+      if (!canvasSelectionMatch) {
+        await handleInsertLayout(layout);
+        return;
+      }
+      try {
+        const curLayers = latestSheetRef.current.layers;
+        const marqueeSet = new Set(canvasMarqueeIds);
+
+        // 1. Preserve original high-res photos from selected boxes/layers before replacing!
+        const preservedPhotos: PhotoItem[] = [];
+        const removeIds = new Set<string>();
+        curLayers.forEach((l, idx) => {
+          if (!marqueeSet.has(l.id) || l.type === 'background') return;
+          removeIds.add(l.id);
+          // Also remove any immediately attached clipped image layers belonging to this selected container
+          if (l.type === 'clip_box' || l.isClipContainer) {
+            let nextIdx = idx + 1;
+            while (nextIdx < curLayers.length && curLayers[nextIdx].isClippingMask) {
+              removeIds.add(curLayers[nextIdx].id);
+              const cl = curLayers[nextIdx];
+              if (cl.type === 'image' && (cl.nativeSrc || cl.imageSrc)) {
+                const pw = Math.max(1, cl.naturalWidth || cl.width);
+                const ph = Math.max(1, cl.naturalHeight || cl.height);
+                const psrc = cl.nativeSrc || cl.imageSrc || '';
+                preservedPhotos.push({
+                  id: cl.sourcePhotoId || cl.id,
+                  name: cl.name,
+                  src: psrc,
+                  thumbnailSrc: psrc,
+                  width: pw,
+                  height: ph,
+                  isPortrait: ph > pw,
+                  isHighlight: false,
+                  size: 0,
+                  lastModified: 0,
+                });
+              }
+              nextIdx++;
+            }
+          }
+          if (l.clippedPhoto && (l.clippedPhoto.nativeSrc || l.clippedPhoto.src)) {
+            const pw = Math.max(1, l.clippedPhoto.naturalWidth || l.width);
+            const ph = Math.max(1, l.clippedPhoto.naturalHeight || l.height);
+            const psrc = l.clippedPhoto.nativeSrc || l.clippedPhoto.src;
+            preservedPhotos.push({
+              id: l.clippedPhoto.photoId || l.id,
+              name: l.name,
+              src: psrc,
+              thumbnailSrc: psrc,
+              width: pw,
+              height: ph,
+              isPortrait: ph > pw,
+              isHighlight: false,
+              size: 0,
+              lastModified: 0,
+            });
+          } else if (l.type === 'image' && !l.isClippingMask && (l.nativeSrc || l.imageSrc)) {
+            const pw = Math.max(1, l.naturalWidth || l.width);
+            const ph = Math.max(1, l.naturalHeight || l.height);
+            const psrc = l.nativeSrc || l.imageSrc || '';
+            preservedPhotos.push({
+              id: l.sourcePhotoId || l.id,
+              name: l.name,
+              src: psrc,
+              thumbnailSrc: psrc,
+              width: pw,
+              height: ph,
+              isPortrait: ph > pw,
+              isHighlight: false,
+              size: 0,
+              lastModified: 0,
+            });
+          }
+        });
+
+        // Deduplicate preserved photos by src
+        const seenSrc = new Set<string>();
+        const uniquePhotos = preservedPhotos.filter((p) => {
+          if (!p.src || seenSrc.has(p.src)) return false;
+          seenSrc.add(p.src);
+          return true;
+        });
+
+        // 2. Load new layout boxes strictly inside the selected side's bounding area!
+        const newLayers = await loadLayoutPsdAsLayers(
+          layout,
+          latestSheetRef.current.spec.workWidth,
+          latestSheetRef.current.spec.workHeight,
+          canvasSelectionMatch.side,
+          canvasSelectionMatch.bounds
+        );
+        if (newLayers.length === 0) {
+          pushToast('Selected layout has no layers to swap.', 'warning');
+          return;
+        }
+
+        // 3. Aspect-Fill (Cover) auto re-clip preserved photos matching orientation!
+        const { updatedLayers } =
+          uniquePhotos.length > 0
+            ? assignPhotosToLayers(newLayers, uniquePhotos, false, clipAsSmartObject)
+            : { updatedLayers: newLayers };
+
+        mutateSheet((prev) => {
+          const kept = prev.layers.filter((l) => !removeIds.has(l.id));
+          return { ...prev, layers: [...kept, ...updatedLayers] };
+        }, true);
+
+        setSelectedLayerIds(updatedLayers.map((l) => l.id));
+        setCanvasMarqueeIds([]);
+        setSelectedClipTarget('slot');
+        pushToast(
+          `Swapped to "${layout.name.replace(/\.psd$/i, '')}" · ${Math.min(
+            uniquePhotos.length,
+            updatedLayers.filter((l) => l.type === 'clip_box').length || uniquePhotos.length
+          )} photo(s) re-clipped`,
+          'success'
+        );
+      } catch (err) {
+        pushToast(
+          `Layout swap failed: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
+    },
+    [canvasMarqueeIds, canvasSelectionMatch, clipAsSmartObject, handleInsertLayout, mutateSheet, pushToast]
   );
 
   // Builder tab: Create 1–9 RAPID_CLIP_BOX layout boxes on LEFT/RIGHT half
@@ -6978,11 +7296,19 @@ export default function App() {
   const handleGeneratedAutoSheets = useCallback(
     (generatedSheets: AlbumSheet[], usedIds: string[], savedDir?: string | null) => {
       if (generatedSheets.length === 0) return;
+      const currentNonEmpty =
+        docsRef.current.length === 1 && isUntouchedBlankSheet(docsRef.current[0])
+          ? 0
+          : docsRef.current.length;
+      const allowed = Math.max(0, MAX_OPEN_DOCS - currentNonEmpty);
+      const toOpen = allowed > 0 ? generatedSheets.slice(0, allowed) : generatedSheets.slice(0, 1);
       setDocs((prev) => {
-        if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return generatedSheets;
-        return [...prev, ...generatedSheets];
+        if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) {
+          return generatedSheets.slice(0, MAX_OPEN_DOCS);
+        }
+        return [...prev, ...toOpen].slice(0, MAX_OPEN_DOCS);
       });
-      setActiveDocId(generatedSheets[0].id);
+      setActiveDocId(toOpen[0].id);
       setHistoryPast([]);
       setHistoryFuture([]);
       historySnapshotRef.current = null;
@@ -7346,6 +7672,91 @@ export default function App() {
     [mutateSheet, pushToast]
   );
 
+  const startSaveProgress = useCallback((label: string, percent = 20) => {
+    if (saveProgressTimerRef.current) {
+      window.clearTimeout(saveProgressTimerRef.current);
+      saveProgressTimerRef.current = null;
+    }
+    setSaveProgress({ label, percent, done: false });
+  }, []);
+
+  const finishSaveProgress = useCallback((label: string) => {
+    if (saveProgressTimerRef.current) {
+      window.clearTimeout(saveProgressTimerRef.current);
+    }
+    setSaveProgress({ label, percent: 100, done: true });
+    saveProgressTimerRef.current = window.setTimeout(() => {
+      setSaveProgress(null);
+      saveProgressTimerRef.current = null;
+    }, 2500);
+  }, []);
+
+  const clearSaveProgress = useCallback(() => {
+    if (saveProgressTimerRef.current) {
+      window.clearTimeout(saveProgressTimerRef.current);
+      saveProgressTimerRef.current = null;
+    }
+    setSaveProgress(null);
+  }, []);
+
+  // Copy 120-DPI flattened preview of active sheet directly to system clipboard (WhatsApp / browser Ctrl+V)
+  const handleSharePreview = useCallback(async () => {
+    const activeDoc = docsRef.current.find((d) => d.id === activeDocIdRef.current);
+    if (!activeDoc || isSharingPreview) return;
+    setIsSharingPreview(true);
+    try {
+      const jpgBytes = await buildSheetJpgBytes(activeDoc, 120, 0.88);
+      const blob = new Blob([new Uint8Array(jpgBytes)], { type: 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+      let pngBlob: Blob | null = null;
+      let pngBytes: Uint8Array | null = null;
+      try {
+        const img = new Image();
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('Could not prepare share preview'));
+          img.src = url;
+        });
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, img.naturalWidth);
+        c.height = Math.max(1, img.naturalHeight);
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.drawImage(img, 0, 0);
+          pngBlob = await new Promise<Blob | null>((resolve) =>
+            c.toBlob((b) => resolve(b), 'image/png')
+          );
+          if (pngBlob) {
+            pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+          }
+          c.width = 0;
+          c.height = 0;
+        }
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+
+      if (pngBytes && window.rapidElectron?.copyImageToClipboard) {
+        const res = await window.rapidElectron.copyImageToClipboard(pngBytes);
+        if (!res.ok) throw new Error(res.error || 'Clipboard write failed');
+      } else if (pngBlob && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      } else {
+        throw new Error('Clipboard image copy is not supported in this browser context.');
+      }
+      pushToast('Copied 120 DPI preview to clipboard — Ready to Paste (Ctrl+V)', 'success');
+    } catch (err) {
+      pushToast(
+        `Share failed: ${err instanceof Error ? err.message : String(err)}`,
+        'error'
+      );
+    } finally {
+      setIsSharingPreview(false);
+    }
+  }, [isSharingPreview, pushToast]);
+
   const handleExportPsd = useCallback(() => {
     setExportModalOpen(true);
   }, []);
@@ -7364,8 +7775,10 @@ export default function App() {
       }
 
       setIsExporting('psd');
+      startSaveProgress(`Saving ${safeBase}.psd...`, 20);
       try {
         const buffer = await buildSheetPsdBuffer(sheet);
+        setSaveProgress({ label: `Saving ${safeBase}.psd...`, percent: 75, done: false });
         if (trimmedDir) {
           const resp = await fetch('/api/fs/save-psd', {
             method: 'POST',
@@ -7380,11 +7793,13 @@ export default function App() {
           if (!resp.ok) {
             throw new Error(data.error || 'Could not save PSD to folder');
           }
-          const savedPath = data.filePath || `${trimmedDir}\\${data.filename || `${safeBase}.psd`}`;
+          const finalName = data.filename || `${safeBase}.psd`;
+          const finalTitle = finalName.replace(/\.psd$/i, '') || safeBase;
+          const savedPath = data.filePath || `${trimmedDir}\\${finalName}`;
           setDocs((prev) =>
             prev.map((d) =>
               d.id === sheet.id
-                ? { ...d, filePath: savedPath, savedAt: Date.now(), isDirty: false }
+                ? { ...d, title: finalTitle, filePath: savedPath, savedAt: Date.now(), isDirty: false }
                 : d
             )
           );
@@ -7392,11 +7807,12 @@ export default function App() {
             sheet,
             loadedFolderName: photoFolderName,
             action: 'export-psd',
-            savedSheetName: data.filename || `${safeBase}.psd`,
+            savedSheetName: finalName,
             filePath: savedPath,
           });
           setExportModalOpen(false);
-          pushToast(`Saved "${data.filename || `${safeBase}.psd`}" to ${trimmedDir}`, 'success');
+          finishSaveProgress(`Saved: ${finalName}`);
+          pushToast(`Saved "${finalName}" to ${trimmedDir}`, 'success');
         } else {
           const blob = new Blob([buffer], { type: 'application/octet-stream' });
           const url = URL.createObjectURL(blob);
@@ -7417,9 +7833,11 @@ export default function App() {
             savedSheetName: `${safeBase}.psd`,
           });
           setExportModalOpen(false);
+          finishSaveProgress(`Saved: ${safeBase}.psd`);
           pushToast(`Downloaded "${safeBase}.psd"`, 'success');
         }
       } catch (err) {
+        clearSaveProgress();
         pushToast(
           `PSD export failed: ${err instanceof Error ? err.message : String(err)}`,
           'error'
@@ -7428,7 +7846,7 @@ export default function App() {
         setIsExporting(null);
       }
     },
-    [photoFolderName, pushToast, sheet]
+    [clearSaveProgress, finishSaveProgress, photoFolderName, pushToast, sheet, startSaveProgress]
   );
 
   // Real Photoshop Ctrl+S (silent overwrite when filePath exists) & Ctrl+Shift+S (Save As dialog)
@@ -7441,7 +7859,6 @@ export default function App() {
 
       setIsExporting('psd');
       try {
-        const buffer = await buildSheetPsdBuffer(activeDoc);
         let targetPath = !saveAs ? activeDoc.filePath : undefined;
 
         if (!targetPath && window.rapidElectron?.saveFileDialog) {
@@ -7454,6 +7871,13 @@ export default function App() {
           }
           targetPath = picked.path;
         }
+
+        const displayName = targetPath
+          ? targetPath.split(/[\\/]/).pop() || `${safeBase}.psd`
+          : `${safeBase}.psd`;
+        startSaveProgress(`Saving ${displayName}...`, 22);
+        const buffer = await buildSheetPsdBuffer(activeDoc);
+        setSaveProgress({ label: `Saving ${displayName}...`, percent: 78, done: false });
 
         if (targetPath && window.rapidElectron?.writeFile) {
           const res = await apiWritePsdFile(targetPath, buffer);
@@ -7483,6 +7907,7 @@ export default function App() {
             savedSheetName: finalName,
             filePath: finalPath,
           });
+          finishSaveProgress(`Saved: ${finalName}`);
           pushToast(`Saved "${finalName}"`, 'success');
           return true;
         } else {
@@ -7505,10 +7930,12 @@ export default function App() {
             action: saveAs ? 'save-as' : 'save',
             savedSheetName: `${safeBase}.psd`,
           });
+          finishSaveProgress(`Saved: ${safeBase}.psd`);
           pushToast(`Saved "${safeBase}.psd"`, 'success');
           return true;
         }
       } catch (err) {
+        clearSaveProgress();
         pushToast(
           `Save failed: ${err instanceof Error ? err.message : String(err)}`,
           'error'
@@ -7518,24 +7945,28 @@ export default function App() {
         setIsExporting(null);
       }
     },
-    [exportDir, photoFolderName, pushToast]
+    [clearSaveProgress, exportDir, finishSaveProgress, photoFolderName, pushToast, startSaveProgress]
   );
 
   const handleExportJpg = useCallback(async () => {
+    const jpgName = `${sheet.title.replace(/\.psd$/i, '')}.jpg`;
     setIsExporting('jpg');
+    startSaveProgress(`Saving ${jpgName}...`, 25);
     try {
       await exportSheetToJpg(sheet);
       void appendWorkRecord({
         sheet,
         loadedFolderName: photoFolderName,
         action: 'export-jpg',
-        savedSheetName: `${sheet.title.replace(/\.psd$/i, '')}.jpg`,
+        savedSheetName: jpgName,
       });
+      finishSaveProgress(`Saved: ${jpgName}`);
       pushToast(
         `Exported ${sheet.spec.widthInches}×${sheet.spec.heightInches} in @ ${sheet.spec.dpi} DPI .JPG`,
         'success'
       );
     } catch (err) {
+      clearSaveProgress();
       pushToast(
         `JPG export failed: ${err instanceof Error ? err.message : String(err)}`,
         'error'
@@ -7543,7 +7974,7 @@ export default function App() {
     } finally {
       setIsExporting(null);
     }
-  }, [photoFolderName, pushToast, sheet]);
+  }, [clearSaveProgress, finishSaveProgress, photoFolderName, pushToast, sheet, startSaveProgress]);
 
   // ALL Photoshop Keyboard Shortcuts!
   useEffect(() => {
@@ -7922,26 +8353,6 @@ export default function App() {
               ? prev
               : 'object_select'
           );
-          return;
-        }
-        if (key === 'u') {
-          if (e.shiftKey) {
-            const order: ShapeKind[] = [
-              'rect',
-              'rounded_rect',
-              'ellipse',
-              'triangle',
-              'polygon',
-              'line',
-              'heart',
-              'badge',
-            ];
-            setShapeOptions((prev) => {
-              const nextIdx = (order.indexOf(prev.kind) + 1) % order.length;
-              return { ...prev, kind: order[nextIdx] };
-            });
-          }
-          setTool('shape');
           return;
         }
         if (key === 'b') {
@@ -8357,6 +8768,7 @@ export default function App() {
           open={autoAlbumOpen}
           photos={photos}
           photoFolderName={photoFolderName}
+          photoFolderPath={serverPhotosDir}
           loadedLayouts={layouts}
           backgroundAssets={assets.filter((a) => a.category === 'backgrounds')}
           hasSettingsBgPath={Boolean(studioSettings.defaultPaths.backgrounds?.trim())}
@@ -8547,6 +8959,8 @@ export default function App() {
         onSelectSubject={() => void handleSelectSubject()}
         onOpenSearchRecords={() => setWorkRecordsOpen(true)}
         onOpenAutoAlbum={() => setAutoAlbumOpen(true)}
+        onSharePreview={() => void handleSharePreview()}
+        isSharingPreview={isSharingPreview}
         onRequestExitApp={handleRequestExitApp}
         shapeOptions={shapeOptions}
         onChangeShapeOptions={(patch) => setShapeOptions((prev) => ({ ...prev, ...patch }))}
@@ -8560,13 +8974,11 @@ export default function App() {
             {!fullscreenClean && !leftCollapsed && (
               <LeftToolRail
                 tool={tool}
-                shapeKind={shapeOptions.kind}
                 showGuides={showGuides}
                 showRulers={showRulers}
                 foregroundColor={brushSettings.color}
                 backgroundColor={backgroundColor}
                 onSelectTool={setTool}
-                onSelectShapeKind={(kind) => setShapeOptions((prev) => ({ ...prev, kind }))}
                 onToggleGuides={() => setShowGuides((v) => !v)}
                 onToggleRulers={() => setShowRulers((v) => !v)}
                 onOpenSheetSize={() => {
@@ -8594,15 +9006,7 @@ export default function App() {
             <div className="relative flex-1 min-w-0 min-h-0 flex flex-col">
               <CanvasEditor
                 sheet={sheet}
-                openDocs={docs.map((d) => ({
-                  id: d.id,
-                  title: d.title,
-                  isEmpty: isUntouchedBlankSheet(d),
-                  isSmartObject: Boolean(d.smartObjectSource),
-                  filePath: d.filePath,
-                  savedAt: d.savedAt,
-                  isDirty: Boolean(d.isDirty),
-                }))}
+                openDocs={openDocsTabs}
                 activeDocId={sheet.id}
                 hasPsdContent={
                   Boolean(sheet.templateId) || sheet.layers.some((l) => l.type !== 'background')
@@ -8769,14 +9173,52 @@ export default function App() {
                   setActiveGroupIds([]);
                   if (mode === 'replace') {
                     setSelectedLayerIds(ids);
+                    setCanvasMarqueeIds(ids);
                   } else if (mode === 'add') {
-                    setSelectedLayerIds((prev) => Array.from(new Set([...prev, ...ids])));
+                    setSelectedLayerIds((prev) => {
+                      const next = Array.from(new Set([...prev, ...ids]));
+                      setCanvasMarqueeIds(next);
+                      return next;
+                    });
                   } else {
                     const rm = new Set(ids);
-                    setSelectedLayerIds((prev) => prev.filter((id) => !rm.has(id)));
+                    setSelectedLayerIds((prev) => {
+                      const next = prev.filter((id) => !rm.has(id));
+                      setCanvasMarqueeIds(next);
+                      return next;
+                    });
                   }
                 }}
               />
+
+              {/* Centered Floating Saving Progress Toast Box directly above Bottom Dock */}
+              {saveProgress && (
+                <div className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-[65] w-[360px] max-w-[92%] rounded-lg border border-white/15 bg-[#18181d]/95 backdrop-blur-md shadow-2xl px-4 py-2.5">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px] font-medium mb-1.5">
+                    <span className="flex items-center gap-2 truncate text-zinc-100">
+                      {saveProgress.done ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <Loader2 className="w-3.5 h-3.5 text-[#E5A93C] animate-spin shrink-0" />
+                      )}
+                      <span className={saveProgress.done ? 'text-emerald-300 truncate' : 'truncate'}>
+                        {saveProgress.label}
+                      </span>
+                    </span>
+                    <span className="font-mono-tabular text-[10.5px] text-zinc-300 shrink-0">
+                      {Math.round(saveProgress.percent)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-200 ${
+                        saveProgress.done ? 'bg-emerald-400' : 'bg-[#E5A93C]'
+                      }`}
+                      style={{ width: `${Math.max(4, Math.min(100, saveProgress.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {/* Subtle Toasts */}
               {toasts.length > 0 && (
@@ -8964,6 +9406,8 @@ export default function App() {
             onDropLayoutFiles={(files) => void handleDropLayoutFiles(files)}
             onSelectTemplate={handleSelectTemplate}
             onInsertLayout={(layout) => void handleInsertLayout(layout)}
+            canvasSelectionMatch={canvasSelectionMatch}
+            onSwapLayoutOnSelectedSide={(layout) => void handleSwapLayoutOnSelectedSide(layout)}
           />
 
           <div className="h-[24px] shrink-0 bg-[#252526] border-y border-white/10 flex items-center px-1 gap-1 select-none">
@@ -9682,6 +10126,7 @@ export default function App() {
         open={autoAlbumOpen}
         photos={photos}
         photoFolderName={photoFolderName}
+        photoFolderPath={serverPhotosDir}
         loadedLayouts={layouts}
         backgroundAssets={assets.filter((a) => a.category === 'backgrounds')}
         hasSettingsBgPath={Boolean(studioSettings.defaultPaths.backgrounds?.trim())}

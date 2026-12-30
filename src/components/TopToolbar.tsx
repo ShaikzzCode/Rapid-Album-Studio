@@ -14,16 +14,17 @@ import {
   Plus,
   Redo2,
   Settings,
+  Share2,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Undo2,
   X,
 } from 'lucide-react';
 import {
   AlbumLayer,
   BrushSettings,
-  ShapeKind,
   ShapeToolOptions,
   SheetSpec,
   ToolMode,
@@ -83,6 +84,8 @@ interface TopToolbarProps {
   onSavePsd?: () => void;
   onSaveAsPsd?: () => void;
   onOpenAutoAlbum?: () => void;
+  onSharePreview?: () => void;
+  isSharingPreview?: boolean;
   onRequestExitApp?: () => void;
   hasActiveDoc?: boolean;
   onExportPsd: () => void;
@@ -166,6 +169,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onSavePsd,
   onSaveAsPsd,
   onOpenAutoAlbum,
+  onSharePreview,
+  isSharingPreview = false,
   onRequestExitApp,
   hasActiveDoc = true,
   onExportPsd,
@@ -191,7 +196,44 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onChangeShapeOptions,
 }) => {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
-  const [activeCaptionCat, setActiveCaptionCat] = useState<string>(CAPTION_CATEGORIES[0].id);
+  const [activeCaptionCat, setActiveCaptionCat] = useState<string>('custom');
+  const [customCaptionDraft, setCustomCaptionDraft] = useState<string>('');
+  const [customCaptions, setCustomCaptions] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('rapidalbum_custom_captions_v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const persistCustomCaptions = (next: string[]) => {
+    setCustomCaptions(next);
+    try {
+      localStorage.setItem('rapidalbum_custom_captions_v1', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const handleSaveCustomCaption = () => {
+    const clean = customCaptionDraft.trim();
+    if (!clean) return;
+    if (customCaptions.some((c) => c.toLowerCase() === clean.toLowerCase())) {
+      setCustomCaptionDraft('');
+      return;
+    }
+    persistCustomCaptions([clean, ...customCaptions]);
+    setCustomCaptionDraft('');
+  };
+
+  const handleDeleteCustomCaption = (idx: number) => {
+    persistCustomCaptions(customCaptions.filter((_, i) => i !== idx));
+  };
 
   const menuItem = (
     label: string,
@@ -383,8 +425,22 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               Captions
             </button>
             {openMenu === 'captions' && (
-              <div className="absolute left-0 top-full mt-0.5 z-[620] w-[430px] max-w-[90vw] bg-[#1e1e23] border border-white/15 rounded shadow-2xl flex overflow-hidden">
-                <div className="w-32 shrink-0 border-r border-white/10 bg-[#16161a] py-1">
+              <div className="absolute left-0 top-full mt-0.5 z-[620] w-[460px] max-w-[92vw] bg-[#1e1e23] border border-white/15 rounded shadow-2xl flex overflow-hidden">
+                <div className="w-36 shrink-0 border-r border-white/10 bg-[#16161a] py-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveCaptionCat('custom')}
+                    className={`w-full px-3 py-1.5 text-left text-[11px] flex items-center justify-between transition-colors border-b border-white/10 mb-0.5 ${
+                      activeCaptionCat === 'custom'
+                        ? 'bg-[#E5A93C] text-[#0D0D0F] font-semibold'
+                        : 'text-[#E5A93C] hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="truncate font-medium">Custom</span>
+                    <span className="text-[9px] font-mono-tabular opacity-80">
+                      {customCaptions.length}
+                    </span>
+                  </button>
                   {CAPTION_CATEGORIES.map((cat) => (
                     <button
                       key={cat.id}
@@ -403,28 +459,110 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                     </button>
                   ))}
                 </div>
-                <div className="flex-1 max-h-72 overflow-y-auto py-1">
-                  {(
-                    CAPTION_CATEGORIES.find((c) => c.id === activeCaptionCat) ||
-                    CAPTION_CATEGORIES[0]
-                  ).captions.map((cap, idx) => (
-                    <button
-                      key={`${activeCaptionCat}-${idx}`}
-                      type="button"
-                      onClick={() => {
-                        onAddCaption?.(cap);
-                        setOpenMenu(null);
+                <div className="flex-1 min-w-0 flex flex-col">
+                  {/* Save Custom Caption input bar */}
+                  <div className="p-2 bg-[#16161a] border-b border-white/10 flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={customCaptionDraft}
+                      onChange={(e) => setCustomCaptionDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleSaveCustomCaption();
+                          setActiveCaptionCat('custom');
+                        }
                       }}
-                      className="w-full px-3 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] transition-colors truncate"
-                      title={cap}
+                      placeholder="Type & save custom caption…"
+                      className="flex-1 min-w-0 h-6 px-2 bg-[#111114] border border-white/15 rounded text-[10.5px] text-white placeholder:text-zinc-500 outline-none focus:border-[#E5A93C]"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customCaptionDraft.trim()}
+                      onClick={() => {
+                        handleSaveCustomCaption();
+                        setActiveCaptionCat('custom');
+                      }}
+                      title="Save custom caption"
+                      className="h-6 px-2 rounded bg-[#E5A93C] hover:bg-[#f0b951] text-[#0D0D0F] text-[10px] font-semibold flex items-center gap-1 shrink-0 disabled:opacity-40"
                     >
-                      {cap}
+                      <Plus className="w-3 h-3" />
+                      Save
                     </button>
-                  ))}
+                  </div>
+                  <div className="flex-1 max-h-72 overflow-y-auto py-1">
+                    {activeCaptionCat === 'custom' ? (
+                      customCaptions.length === 0 ? (
+                        <div className="px-3 py-6 text-center text-[10.5px] text-zinc-500">
+                          No saved custom captions yet. Type above and click Save.
+                        </div>
+                      ) : (
+                        customCaptions.map((cap, idx) => (
+                          <div
+                            key={`custom-${idx}`}
+                            className="group flex items-center gap-1 px-2 hover:bg-white/6 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onAddCaption?.(cap);
+                                setOpenMenu(null);
+                              }}
+                              className="flex-1 min-w-0 px-1.5 py-1.5 text-left text-[11px] text-zinc-200 hover:text-[#E5A93C] truncate"
+                              title={cap}
+                            >
+                              {cap}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteCustomCaption(idx);
+                              }}
+                              title="Delete saved caption"
+                              className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/15 shrink-0 opacity-70 group-hover:opacity-100"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))
+                      )
+                    ) : (
+                      (
+                        CAPTION_CATEGORIES.find((c) => c.id === activeCaptionCat) ||
+                        CAPTION_CATEGORIES[0]
+                      ).captions.map((cap, idx) => (
+                        <button
+                          key={`${activeCaptionCat}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            onAddCaption?.(cap);
+                            setOpenMenu(null);
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-[11px] text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] transition-colors truncate"
+                          title={cap}
+                        >
+                          {cap}
+                        </button>
+                      ))
+                    )}
+                  </div>
                 </div>
               </div>
             )}
           </div>
+
+          {/* Share Button (right next to Captions — copies 120-DPI preview to clipboard for WhatsApp/browser paste) */}
+          <button
+            type="button"
+            disabled={!hasActiveDoc || isSharingPreview}
+            onClick={() => onSharePreview?.()}
+            title="Copy 120 DPI preview to clipboard — ready to paste (Ctrl+V) in WhatsApp or browser"
+            className="ml-0.5 flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-emerald-500/35 bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/22 disabled:opacity-40 transition-colors whitespace-nowrap"
+          >
+            <Share2 className="w-3 h-3" />
+            <span>{isSharingPreview ? 'Copying…' : 'Share'}</span>
+          </button>
         </div>
 
         {/* Right summary & Exports */}
@@ -1117,137 +1255,6 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               >
                 Select Subject
               </button>
-            </div>
-          )}
-
-          {tool === 'shape' && (
-            <div className="flex flex-wrap items-center gap-2 border-l border-white/10 pl-2">
-              <span className="text-[11px] font-semibold text-[#E5A93C] whitespace-nowrap">
-                Shape (U)
-              </span>
-              <select
-                value={shapeOptions.kind}
-                onChange={(e) =>
-                  onChangeShapeOptions?.({ kind: e.target.value as ShapeKind })
-                }
-                title="Select shape sub-tool"
-                className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1.5 py-0.5 outline-none"
-              >
-                <option value="rect">Rectangle</option>
-                <option value="rounded_rect">Rounded Rect</option>
-                <option value="ellipse">Ellipse</option>
-                <option value="triangle">Triangle</option>
-                <option value="polygon">Polygon / Star</option>
-                <option value="line">Line</option>
-                <option value="heart">Heart</option>
-                <option value="badge">Wedding Badge</option>
-              </select>
-              <label className="flex items-center gap-1 text-[10px] text-zinc-300 cursor-pointer select-none whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={shapeOptions.fillEnabled}
-                  onChange={(e) => onChangeShapeOptions?.({ fillEnabled: e.target.checked })}
-                  className="w-3 h-3 accent-[#E5A93C]"
-                />
-                <span>Fill</span>
-              </label>
-              <input
-                type="color"
-                value={shapeOptions.fillColor}
-                disabled={!shapeOptions.fillEnabled}
-                onChange={(e) => onChangeShapeOptions?.({ fillColor: e.target.value })}
-                title="Shape fill color"
-                className="w-5 h-5 rounded border border-white/25 bg-transparent cursor-pointer disabled:opacity-35"
-              />
-              <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
-                <span>Stroke</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={80}
-                  value={shapeOptions.strokeWidth}
-                  onChange={(e) =>
-                    onChangeShapeOptions?.({
-                      strokeWidth: Math.max(0, Math.min(80, Number(e.target.value) || 0)),
-                    })
-                  }
-                  className="w-10 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
-                />
-              </label>
-              <input
-                type="color"
-                value={shapeOptions.strokeColor}
-                onChange={(e) => onChangeShapeOptions?.({ strokeColor: e.target.value })}
-                title="Shape stroke color"
-                className="w-5 h-5 rounded border border-white/25 bg-transparent cursor-pointer"
-              />
-              <select
-                value={shapeOptions.strokeDash}
-                onChange={(e) =>
-                  onChangeShapeOptions?.({
-                    strokeDash: e.target.value as 'solid' | 'dashed' | 'dotted',
-                  })
-                }
-                className="bg-[#111114] border border-white/15 rounded text-[10px] text-zinc-100 px-1 py-0.5 outline-none"
-              >
-                <option value="solid">Solid</option>
-                <option value="dashed">Dashed</option>
-                <option value="dotted">Dotted</option>
-              </select>
-              {shapeOptions.kind === 'rounded_rect' && (
-                <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
-                  <span>R</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={400}
-                    value={shapeOptions.cornerRadius}
-                    onChange={(e) =>
-                      onChangeShapeOptions?.({
-                        cornerRadius: Math.max(0, Math.min(400, Number(e.target.value) || 0)),
-                      })
-                    }
-                    className="w-11 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
-                  />
-                </label>
-              )}
-              {shapeOptions.kind === 'polygon' && (
-                <>
-                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
-                    <span>Sides</span>
-                    <input
-                      type="number"
-                      min={3}
-                      max={12}
-                      value={shapeOptions.polygonSides}
-                      onChange={(e) =>
-                        onChangeShapeOptions?.({
-                          polygonSides: Math.max(3, Math.min(12, Number(e.target.value) || 6)),
-                        })
-                      }
-                      className="w-9 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
-                    />
-                  </label>
-                  <label className="flex items-center gap-1 text-[10px] text-zinc-400 whitespace-nowrap">
-                    <span>Star%</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={80}
-                      value={shapeOptions.starIndent}
-                      onChange={(e) =>
-                        onChangeShapeOptions?.({
-                          starIndent: Math.max(0, Math.min(80, Number(e.target.value) || 0)),
-                        })
-                      }
-                      className="w-10 px-1 py-0.5 text-[10px] font-mono-tabular bg-[#111114] border border-white/15 rounded text-white text-center"
-                    />
-                  </label>
-                </>
-              )}
-              <span className="text-[10px] text-zinc-500 whitespace-nowrap">
-                Drag on sheet to draw clipping-ready vector shape
-              </span>
             </div>
           )}
 
