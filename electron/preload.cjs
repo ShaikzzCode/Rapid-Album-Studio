@@ -39,4 +39,11 @@ contextBridge.exposeInMainWorld('rapidElectron', {
     ipcRenderer.on('split-images:closed', handler);
     return () => ipcRenderer.removeListener('split-images:closed', handler);
   },
+  controllerStatus: () => ipcRenderer.invoke('controller:status'),
+  controllerStart: () => ipcRenderer.invoke('controller:start'),
+  controllerStop: () => ipcRenderer.invoke('controller:stop'),
+  controllerSetMode: (mode) => ipcRenderer.invoke('controller:set-mode', mode),
+  controllerReleaseKeys: () => ipcRenderer.invoke('controller:release-keys'),
+  loadAppSettings: () => ipcRenderer.invoke('load-app-settings'),
+  saveAppSettings: (patch) => ipcRenderer.invoke('save-app-settings', patch),
 });

@@ -15,6 +15,87 @@ let activePort = 3000;
 let lastSplitState = null;
 let isForceQuitting = false;
 
+const { createNativeMouseBridge } = require('./nativeMouseBridge.cjs');
+const nativeMouseBridge = createNativeMouseBridge({
+  getWindowBounds: () =>
+    mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null,
+});
+global.__rapidNativeMouseBridge = nativeMouseBridge;
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
+function getAppSettingsPath() {
+  return path.join(app.getPath('userData'), 'rapid_settings.json');
+}
+
+function readAppSettingsDisk() {
+  try {
+    const p = getAppSettingsPath();
+    if (!fs.existsSync(p)) return null;
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeAppSettingsDisk(patch) {
+  try {
+    const p = getAppSettingsPath();
+    const existing = readAppSettingsDisk() || {};
+    const next = {
+      ...existing,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+      updatedAt: Date.now(),
+    };
+    if (
+      patch &&
+      patch.studioSettings &&
+      typeof patch.studioSettings === 'object' &&
+      existing.studioSettings &&
+      typeof existing.studioSettings === 'object'
+    ) {
+      next.studioSettings = {
+        ...existing.studioSettings,
+        ...patch.studioSettings,
+        defaultPaths: {
+          ...(existing.studioSettings.defaultPaths || {}),
+          ...(patch.studioSettings.defaultPaths || {}),
+        },
+      };
+    }
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const tmp = `${p}.rapidtmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, p);
+    return { ok: true, filePath: p, data: next };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? String(err.message) : 'Failed to save settings' };
+  }
+}
+
+function shutdownAllServices() {
+  try {
+    nativeMouseBridge.stop();
+  } catch {}
+  try {
+    if (typeof global.__rapidCloseServer === 'function') {
+      global.__rapidCloseServer();
+    }
+  } catch {}
+}
+
 function getDialogDirsPath() {
   return path.join(app.getPath('userData'), 'dialog-dirs.json');
 }
@@ -375,6 +456,7 @@ function registerIpcHandlers() {
   // Confirm full app exit after renderer finishes checking/saving all dirty sheets
   ipcMain.handle('app:confirm-exit', async () => {
     isForceQuitting = true;
+    shutdownAllServices();
     if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
       splitImagesWindow.destroy();
       splitImagesWindow = null;
@@ -385,6 +467,38 @@ function registerIpcHandlers() {
     }
     app.quit();
     return { ok: true };
+  });
+
+  // Permanent disk settings (rapid_settings.json in userData — survives port changes & reinstalls)
+  ipcMain.handle('load-app-settings', async () => readAppSettingsDisk());
+  ipcMain.handle('save-app-settings', async (_event, patch) => writeAppSettingsDisk(patch));
+
+  // Mobile Controller persistent User32 native mouse & keyboard bridge IPC
+  ipcMain.handle('controller:status', async () => nativeMouseBridge.getStatus());
+  ipcMain.handle('controller:start', async () => nativeMouseBridge.start());
+  ipcMain.handle('controller:stop', async () => nativeMouseBridge.stop());
+  ipcMain.handle('controller:set-mode', async (_event, mode) =>
+    nativeMouseBridge.setMode(mode === 'studio' ? 'studio' : 'pc')
+  );
+  ipcMain.handle('controller:release-keys', async () => nativeMouseBridge.releaseAll());
+  ipcMain.on('controller:input', (_event, payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    console.log('[Controller Input]', payload);
+    const type = String(payload.t || payload.type || '');
+    if (type === 'm' || type === 'move') nativeMouseBridge.move(Number(payload.dx) || 0, Number(payload.dy) || 0);
+    else if (type === 'w' || type === 'wheel') nativeMouseBridge.wheel(Number(payload.dy) || 0, Number(payload.dx) || 0);
+    else if (type === 'c' || type === 'click' || type === 'mouse') {
+      const btn = payload.btn === 'right' || payload.btn === 'middle' ? payload.btn : 'left';
+      const kind = payload.kind === 'down' || payload.kind === 'up' || payload.kind === 'dblclick' ? payload.kind : 'click';
+      nativeMouseBridge.mouseButton(btn, kind);
+    } else if (type === 'k' || type === 'key') {
+      const action = payload.action === 'down' || payload.action === 'up' ? payload.action : 'tap';
+      nativeMouseBridge.key(String(payload.key || ''), action);
+    } else if (type === 'cb' || type === 'combo') {
+      nativeMouseBridge.combo(Array.isArray(payload.mods) ? payload.mods : [], String(payload.key || ''));
+    } else if (type === 'rel' || type === 'release_all') {
+      nativeMouseBridge.releaseAll();
+    }
   });
 
   // Monthly partitioned work records (rapid_records_YYYY-MM.json inside userData)
@@ -500,14 +614,28 @@ function registerIpcHandlers() {
   });
 }
 
-// Automatically ek khali port dhoondhne ka function
-function getFreePort(startPort) {
+// Automatically find a free port on 0.0.0.0 (3000..3999, fallback to OS ephemeral port 0)
+function getFreePort(startPort = 3000, maxPort = 3999) {
   return new Promise((resolve) => {
     const server = net.createServer();
     server.unref();
-    server.on('error', () => resolve(getFreePort(startPort + 1)));
-    server.listen(startPort, '127.0.0.1', () => {
-      const port = server.address().port;
+    server.on('error', () => {
+      if (startPort >= maxPort) {
+        const ephem = net.createServer();
+        ephem.unref();
+        ephem.on('error', () => resolve(0));
+        ephem.listen(0, '0.0.0.0', () => {
+          const addr = ephem.address();
+          const chosen = addr && typeof addr === 'object' ? addr.port : 0;
+          ephem.close(() => resolve(chosen));
+        });
+      } else {
+        resolve(getFreePort(startPort + 1, maxPort));
+      }
+    });
+    server.listen(startPort, '0.0.0.0', () => {
+      const addr = server.address();
+      const port = addr && typeof addr === 'object' ? addr.port : startPort;
       server.close(() => resolve(port));
     });
   });
@@ -548,7 +676,13 @@ function createWindow(port) {
     }
   });
 
+  mainWindow.on('move', () => nativeMouseBridge.syncBoundsClamp(false));
+  mainWindow.on('resize', () => nativeMouseBridge.syncBoundsClamp(false));
+
   mainWindow.on('closed', () => {
+    try {
+      nativeMouseBridge.releaseAll();
+    } catch {}
     if (splitImagesWindow && !splitImagesWindow.isDestroyed()) {
       splitImagesWindow.close();
     }
@@ -556,19 +690,28 @@ function createWindow(port) {
   });
 }
 
-function waitForServer(port, callback) {
+function waitForServer(initialPort, callback) {
   let attempts = 0;
   const interval = setInterval(() => {
     attempts++;
+    const livePort =
+      typeof global.__rapidActivePort === 'number' && global.__rapidActivePort > 0
+        ? global.__rapidActivePort
+        : initialPort;
+    activePort = livePort;
+    if (!livePort) {
+      if (attempts > 50) clearInterval(interval);
+      return;
+    }
     http
-      .get(`http://127.0.0.1:${port}`, (res) => {
+      .get(`http://127.0.0.1:${livePort}`, (res) => {
         if (res.statusCode === 200 || res.statusCode === 304) {
           clearInterval(interval);
-          callback(port);
+          callback(livePort);
         }
       })
       .on('error', () => {
-        if (attempts > 30) {
+        if (attempts > 40) {
           clearInterval(interval);
           if (!mainWindow) {
             mainWindow = new BrowserWindow({
@@ -591,23 +734,35 @@ function waitForServer(port, callback) {
   }, 200);
 }
 
-app.whenReady().then(async () => {
-  registerIpcHandlers();
+if (gotSingleInstanceLock) {
+  app.whenReady().then(async () => {
+    registerIpcHandlers();
 
-  activePort = await getFreePort(3000);
-  process.env.PORT = String(activePort);
-  process.env.NODE_ENV = 'production';
+    activePort = await getFreePort(3000, 3999);
+    process.env.PORT = String(activePort);
+    process.env.NODE_ENV = 'production';
+    process.env.RAPID_USER_DATA_DIR = app.getPath('userData');
 
-  try {
-    require(path.join(__dirname, '../dist-server/server.cjs'));
-  } catch (err) {
-    console.error('Server start error:', err);
-  }
+    try {
+      require(path.join(__dirname, '../dist-server/server.cjs'));
+    } catch (err) {
+      console.error('Server start error:', err);
+    }
 
-  waitForServer(activePort, createWindow);
+    waitForServer(activePort, createWindow);
+  });
+}
+
+app.on('before-quit', () => {
+  shutdownAllServices();
+});
+
+app.on('will-quit', () => {
+  shutdownAllServices();
 });
 
 app.on('window-all-closed', () => {
+  shutdownAllServices();
   if (process.platform !== 'darwin') {
     app.quit();
   }

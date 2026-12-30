@@ -419,6 +419,22 @@ export interface StudioDefaultPaths {
   defaultImages?: string;
 }
 
+export interface VoiceCommandRule {
+  id: string;
+  label: string;
+  action: string;
+  phrases: string[];
+  enabled?: boolean;
+  description?: string;
+}
+
+export interface VoiceSettings {
+  enablePhoneMic: boolean;
+  enablePcMic: boolean;
+  language: 'en-IN' | 'hi-IN' | 'en-US';
+  commands: VoiceCommandRule[];
+}
+
 export interface StudioSettings {
   theme: AppThemeId;
   customThemes?: StudioThemeDef[];
@@ -426,6 +442,25 @@ export interface StudioSettings {
   useCustomColors?: boolean;
   showTooltips?: boolean;
   uiFontSize?: number; // 10..18px
+  mouseDpi?: number; // 400..2400 DPI
+  pointerAcceleration?: boolean;
+  controllerPort?: number;
+  controllerAutoStart?: boolean;
+  defaultSheetWidth?: number;
+  defaultSheetHeight?: number;
+  defaultSheetDpi?: number;
+  randomBg?: boolean;
+  voice?: VoiceSettings;
+  controllerStudioLayout?: Array<{
+    id: string;
+    label: string;
+    subtitle?: string;
+    kind: 'section' | 'action' | 'custom';
+    visible: boolean;
+    actionType: 'voice' | 'combo' | 'key' | 'hold_key' | 'builder_section' | 'layouts_section' | 'images_section';
+    actionValue: string;
+    accent?: 'default' | 'green' | 'amber' | 'sky';
+  }>;
   defaultPaths: StudioDefaultPaths;
 }
 

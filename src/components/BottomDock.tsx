@@ -80,6 +80,10 @@ interface BottomDockProps {
   onPFixBatchProcess: () => void;
   onPFixLoadCubeLut: (file: File) => void;
   onApplySkinFix?: (settings: SkinFixSettings) => void;
+  // Optional voice navigation props
+  externalTabSignal?: { tab: 'images' | 'assets' | 'pfix' | 'builder'; nonce: number } | null;
+  focusedPhotoId?: string | null;
+  voiceStickyMod?: 'shift' | 'ctrl' | null;
 }
 
 type PhotoFilter = 'all' | 'red' | 'yellow' | 'landscape' | 'unused';
@@ -156,6 +160,9 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   onPFixBatchProcess,
   onPFixLoadCubeLut,
   onApplySkinFix,
+  externalTabSignal,
+  focusedPhotoId,
+  voiceStickyMod,
 }) => {
   const [activeTab, setActiveTab] = useState<'images' | 'assets' | 'pfix' | 'builder'>('images');
   const [bgGenMode, setBgGenMode] = useState<'gradient' | 'split' | 'half'>('gradient');
@@ -280,6 +287,32 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
     () => assets.filter((a) => a.category === assetSubTab),
     [assets, assetSubTab]
   );
+
+  // Switch active tab when voice command requests it (e.g., "open images")
+  useEffect(() => {
+    if (!externalTabSignal) return;
+    setActiveTab(externalTabSignal.tab);
+    if (externalTabSignal.tab === 'images') {
+      setPhotoFilter('all');
+    }
+  }, [externalTabSignal]);
+
+  // Smoothly scroll the focused photo row into view during voice Next/Back navigation
+  useEffect(() => {
+    if (!focusedPhotoId || activeTab !== 'images') return;
+    const el = stripRef.current;
+    if (!el) return;
+    const idx = filteredPhotos.findIndex((p) => p.id === focusedPhotoId);
+    if (idx === -1) return;
+    const row = Math.floor(idx / cols);
+    const rowTop = row * rowStride;
+    const rowBottom = rowTop + cardHeight;
+    if (rowTop < el.scrollTop) {
+      el.scrollTop = Math.max(0, rowTop - 8);
+    } else if (rowBottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = Math.max(0, rowBottom - el.clientHeight + 16);
+    }
+  }, [focusedPhotoId, activeTab, filteredPhotos, cols, rowStride, cardHeight]);
 
   return (
     <section className="flex-1 min-h-0 flex flex-col bg-[#1E1E1E]">
@@ -592,6 +625,17 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
                 Total: <span className="text-white">{counts.total}</span> · Used:{' '}
                 <span className="text-emerald-400">{counts.used}</span>
               </span>
+              {voiceStickyMod && (
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider whitespace-nowrap ${
+                    voiceStickyMod === 'shift'
+                      ? 'bg-sky-500/20 text-sky-300 border border-sky-400/50'
+                      : 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                  }`}
+                >
+                  Voice: {voiceStickyMod === 'shift' ? 'Shift Hold' : 'Ctrl Hold'}
+                </span>
+              )}
               <span className="flex items-center gap-1 whitespace-nowrap">
                 <span className="inline-block w-2.5 h-2.5 bg-[#7F1D1D] border-2 border-[#EF4444] rounded-[1px]" />
                 Big/Highlight
@@ -697,6 +741,7 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
                         ? '2px solid #FACC15'
                         : '2px solid #33333D';
 
+                    const isFocused = Boolean(focusedPhotoId && photo.id === focusedPhotoId);
                     return (
                       <div
                         key={photo.id}
@@ -731,7 +776,11 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
                           });
                         }}
                         className={`group relative rounded-[4px] cursor-pointer overflow-hidden flex flex-col transition-transform ${
-                          isSelected
+                          isFocused
+                            ? isSelected
+                              ? 'ring-2 ring-cyan-400 ring-offset-2 ring-offset-[#E5A93C]'
+                              : 'ring-2 ring-cyan-400 ring-offset-2 ring-offset-[#161619]'
+                            : isSelected
                             ? 'ring-2 ring-[#E5A93C] ring-offset-2 ring-offset-[#161619]'
                             : 'hover:brightness-110'
                         }`}

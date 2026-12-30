@@ -1,10 +1,429 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { promisify } from 'node:util';
 import express, { Request, Response } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import QRCode from 'qrcode';
+import selfsigned from 'selfsigned';
 import { readPsd } from 'ag-psd';
+import { getControllerHtml } from './controllerPage';
+import {
+  DEFAULT_CONTROLLER_STUDIO_ITEMS,
+  normalizeControllerStudioLayout,
+  type ControllerStudioItem,
+} from './src/data/defaultControllerStudio';
+
+interface NativeMouseBridgeLike {
+  start: () => BridgeStatus;
+  stop: () => BridgeStatus;
+  releaseAll: () => BridgeStatus;
+  setMode: (mode: 'pc' | 'studio') => BridgeStatus;
+  move: (dx: number, dy: number) => boolean;
+  mouseButton: (btn: 'left' | 'right' | 'middle', action: 'down' | 'up' | 'click' | 'dblclick') => boolean;
+  wheel: (dy: number, dx?: number) => boolean;
+  key: (keyName: string, action?: 'down' | 'up' | 'tap') => boolean;
+  combo: (mods: string[], keyName: string) => boolean;
+  getStatus: () => BridgeStatus;
+}
+
+interface BridgeStatus {
+  running: boolean;
+  ready: boolean;
+  mode: 'pc' | 'studio';
+  isWindows: boolean;
+  platform: string;
+  heldModifiers: string[];
+  heldMouseButtons: string[];
+  lastError: string | null;
+}
+
+interface LanInterfaceInfo {
+  name: string;
+  address: string;
+  priority: number;
+}
+
+const VIRTUAL_ADAPTER_PATTERN =
+  /vmware|virtualbox|vbox|vethernet|hyper-v|wsl|zerotier|tailscale|docker|virbr|hamachi|radmin|npcap|loopback|tunnel|teredo|isatap/i;
+
+function isValidLanIpv4(ip: string): boolean {
+  if (!ip || typeof ip !== 'string') return false;
+  if (ip.startsWith('127.') || ip.startsWith('169.254.')) return false;
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+}
+
+function getIpv4Priority(ip: string, adapterName: string): number {
+  const parts = ip.split('.').map(Number);
+  const isWifiOrHotspot = /wi-?fi|wlan|wireless|hotspot|local area connection\*/i.test(adapterName);
+  const bonus = isWifiOrHotspot ? 0 : 1;
+  if (parts[0] === 192 && parts[1] === 168) return 0 + bonus;
+  if (parts[0] === 10) return 2 + bonus;
+  if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return 4 + bonus;
+  return 10 + bonus;
+}
+
+function getLanIpv4Interfaces(): LanInterfaceInfo[] {
+  const nets = os.networkInterfaces();
+  const seen = new Set<string>();
+  const results: LanInterfaceInfo[] = [];
+
+  for (const name of Object.keys(nets)) {
+    if (VIRTUAL_ADAPTER_PATTERN.test(name)) continue;
+    const list = nets[name];
+    if (!Array.isArray(list)) continue;
+    for (const net of list) {
+      const fam = String(net.family);
+      if ((fam !== 'IPv4' && fam !== '4') || net.internal) continue;
+      const addr = String(net.address || '').trim();
+      if (!isValidLanIpv4(addr)) continue;
+      if (seen.has(addr)) continue;
+      seen.add(addr);
+      results.push({
+        name,
+        address: addr,
+        priority: getIpv4Priority(addr, name),
+      });
+    }
+  }
+
+  return results.sort((a, b) => a.priority - b.priority || a.address.localeCompare(b.address));
+}
+
+const SERVER_VK_MAP: Record<string, number> = {
+  shift: 0x10,
+  ctrl: 0x11,
+  control: 0x11,
+  alt: 0x12,
+  v: 0x56,
+  u: 0x55,
+  t: 0x54,
+  z: 0x5a,
+  s: 0x53,
+  c: 0x43,
+  x: 0x58,
+  a: 0x41,
+  d: 0x44,
+  y: 0x59,
+  p: 0x50,
+  enter: 0x0d,
+  return: 0x0d,
+  esc: 0x1b,
+  escape: 0x1b,
+  delete: 0x2e,
+  del: 0x2e,
+  backspace: 0x08,
+  tab: 0x09,
+  space: 0x20,
+  left: 0x25,
+  up: 0x26,
+  right: 0x27,
+  down: 0x28,
+};
+
+const STANDALONE_PS_BRIDGE = `
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'
+Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RapidNativeInput {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll", SetLastError = true)] public static extern void mouse_event(uint f, int dx, int dy, int d, UIntPtr e);
+    [DllImport("user32.dll", SetLastError = true)] public static extern void keybd_event(byte vk, byte scan, uint f, UIntPtr e);
+    public const uint LD=0x0002, LU=0x0004, RD=0x0008, RU=0x0010, MD=0x0020, MU=0x0040, WH=0x0800, HWH=0x01000, KU=0x0002;
+    public static void Move(int dx, int dy) {
+        POINT p;
+        if (!GetCursorPos(out p)) return;
+        SetCursorPos(p.X + dx, p.Y + dy);
+    }
+    public static void Btn(uint f, int data) { mouse_event(f, 0, 0, data, UIntPtr.Zero); }
+    public static void Click(uint df, uint uf) { mouse_event(df,0,0,0,UIntPtr.Zero); System.Threading.Thread.Sleep(8); mouse_event(uf,0,0,0,UIntPtr.Zero); }
+    public static void DblClick() { Click(LD, LU); System.Threading.Thread.Sleep(35); Click(LD, LU); }
+    public static void KeyDown(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); }
+    public static void KeyUp(byte vk) { keybd_event(vk, 0, KU, UIntPtr.Zero); }
+    public static void KeyTap(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); System.Threading.Thread.Sleep(12); keybd_event(vk, 0, KU, UIntPtr.Zero); }
+}
+'@
+try { [RapidNativeInput]::SetProcessDPIAware() | Out-Null } catch {}
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+while ($true) {
+    $line = $reader.ReadLine()
+    if ($null -eq $line) { break }
+    $line = $line.Trim()
+    if ($line.Length -eq 0) { continue }
+    $p = $line.Split(' ')
+    $cmd = $p[0].ToUpperInvariant()
+    if ($cmd -eq 'EXIT') { break }
+    try {
+        switch ($cmd) {
+            'MOVE'        { if ($p.Length -ge 3) { [RapidNativeInput]::Move([int]$p[1], [int]$p[2]) } }
+            'LEFTDOWN'    { [RapidNativeInput]::Btn([RapidNativeInput]::LD, 0) }
+            'LEFTUP'      { [RapidNativeInput]::Btn([RapidNativeInput]::LU, 0) }
+            'LEFTCLICK'   { [RapidNativeInput]::Click([RapidNativeInput]::LD, [RapidNativeInput]::LU) }
+            'DBLCLICK'    { [RapidNativeInput]::DblClick() }
+            'RIGHTDOWN'   { [RapidNativeInput]::Btn([RapidNativeInput]::RD, 0) }
+            'RIGHTUP'     { [RapidNativeInput]::Btn([RapidNativeInput]::RU, 0) }
+            'RIGHTCLICK'  { [RapidNativeInput]::Click([RapidNativeInput]::RD, [RapidNativeInput]::RU) }
+            'MIDDLEDOWN'  { [RapidNativeInput]::Btn([RapidNativeInput]::MD, 0) }
+            'MIDDLEUP'    { [RapidNativeInput]::Btn([RapidNativeInput]::MU, 0) }
+            'MIDDLECLICK' { [RapidNativeInput]::Click([RapidNativeInput]::MD, [RapidNativeInput]::MU) }
+            'WHEEL'       { if ($p.Length -ge 2) { [RapidNativeInput]::Btn([RapidNativeInput]::WH, [int]$p[1]) } }
+            'HWHEEL'      { if ($p.Length -ge 2) { [RapidNativeInput]::Btn([RapidNativeInput]::HWH, [int]$p[1]) } }
+            'KEYDOWN'     { if ($p.Length -ge 2) { [RapidNativeInput]::KeyDown([byte][int]$p[1]) } }
+            'KEYUP'       { if ($p.Length -ge 2) { [RapidNativeInput]::KeyUp([byte][int]$p[1]) } }
+            'KEYTAP'      { if ($p.Length -ge 2) { [RapidNativeInput]::KeyTap([byte][int]$p[1]) } }
+            'REL'         { [RapidNativeInput]::KeyUp(0x10); [RapidNativeInput]::KeyUp(0x11); [RapidNativeInput]::KeyUp(0x12); [RapidNativeInput]::Btn([RapidNativeInput]::LU,0); [RapidNativeInput]::Btn([RapidNativeInput]::RU,0); [RapidNativeInput]::Btn([RapidNativeInput]::MU,0) }
+        }
+    } catch { [Console]::Error.WriteLine($_.Exception.Message) }
+}
+`;
+
+function resolveServerVk(keyName: string): number | null {
+  const s = String(keyName || '').trim().toLowerCase();
+  if (!s) return null;
+  if (Object.prototype.hasOwnProperty.call(SERVER_VK_MAP, s)) return SERVER_VK_MAP[s];
+  if (/^0x[0-9a-f]+$/i.test(s)) {
+    const n = parseInt(s, 16);
+    return n >= 1 && n <= 254 ? n : null;
+  }
+  if (/^[a-z]$/.test(s)) return s.toUpperCase().charCodeAt(0);
+  if (/^[0-9]$/.test(s)) return s.charCodeAt(0);
+  return null;
+}
+
+function createStandaloneBridge(): NativeMouseBridgeLike {
+  const isWindows = process.platform === 'win32';
+  let running = true;
+  let ready = !isWindows;
+  let mode: 'pc' | 'studio' = 'pc';
+  let lastError: string | null = null;
+  let ps: ChildProcessWithoutNullStreams | null = null;
+  let stdoutBuf = '';
+  let pendingLines: string[] = [];
+  let explicitlyStopped = false;
+  const heldModifiers = new Set<string>();
+  const heldMouseButtons = new Set<string>();
+
+  const status = (): BridgeStatus => ({
+    running,
+    ready,
+    mode,
+    isWindows,
+    platform: process.platform,
+    heldModifiers: Array.from(heldModifiers),
+    heldMouseButtons: Array.from(heldMouseButtons),
+    lastError,
+  });
+
+  const spawnPs = () => {
+    if (!isWindows) {
+      running = true;
+      ready = true;
+      return;
+    }
+    if (ps && !ps.killed && !ps.stdin.destroyed) return;
+    running = true;
+    ready = false;
+    try {
+      const encoded = Buffer.from(STANDALONE_PS_BRIDGE, 'utf16le').toString('base64');
+      console.log('[Controller Bridge] Spawning standalone Windows user32.dll helper...');
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      ps = child;
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        let idx: number;
+        while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, idx).trim();
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          if (line === 'READY') {
+            ready = true;
+            console.log('[Controller Bridge] Standalone Windows helper READY (60fps)');
+            const q = pendingLines;
+            pendingLines = [];
+            for (const cmd of q) {
+              try {
+                if (!child.stdin.destroyed) child.stdin.write(cmd + '\n');
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        const msg = chunk.toString('utf8').trim();
+        if (msg) {
+          lastError = msg.slice(0, 300);
+          console.error('[Controller Bridge Error]', lastError);
+        }
+      });
+      child.on('exit', () => {
+        if (ps === child) {
+          ps = null;
+          ready = false;
+          running = false;
+          heldModifiers.clear();
+          heldMouseButtons.clear();
+        }
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      ps = null;
+      ready = false;
+      running = false;
+    }
+  };
+
+  const writeLine = (cmd: string, autoSpawn = true): boolean => {
+    if (!isWindows) return true;
+    if (autoSpawn && (!ps || ps.killed || ps.stdin.destroyed) && !explicitlyStopped) {
+      spawnPs();
+    }
+    if (!ps || ps.stdin.destroyed) return false;
+    if (!ready) {
+      if (pendingLines.length < 180) pendingLines.push(cmd);
+      return true;
+    }
+    try {
+      ps.stdin.write(cmd + '\n');
+      return true;
+    } catch {
+      ps = null;
+      ready = false;
+      if (autoSpawn && !explicitlyStopped) {
+        spawnPs();
+        pendingLines.push(cmd);
+      }
+      return false;
+    }
+  };
+
+  return {
+    start: () => {
+      explicitlyStopped = false;
+      spawnPs();
+      return status();
+    },
+    stop: () => {
+      explicitlyStopped = true;
+      if (ps) {
+        writeLine('REL', false);
+        const proc = ps;
+        ps = null;
+        try {
+          proc.stdin.write('EXIT\n');
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          try {
+            if (!proc.killed) proc.kill();
+          } catch {
+            // ignore
+          }
+        }, 150);
+      }
+      running = false;
+      ready = !isWindows;
+      pendingLines = [];
+      heldModifiers.clear();
+      heldMouseButtons.clear();
+      return status();
+    },
+    releaseAll: () => {
+      heldModifiers.clear();
+      heldMouseButtons.clear();
+      writeLine('REL', false);
+      return status();
+    },
+    setMode: (next) => {
+      mode = next === 'studio' ? 'studio' : 'pc';
+      return status();
+    },
+    move: (dx, dy) => {
+      explicitlyStopped = false;
+      const ix = Math.max(-2000, Math.min(2000, Math.round(dx || 0)));
+      const iy = Math.max(-2000, Math.min(2000, Math.round(dy || 0)));
+      if (ix === 0 && iy === 0) return true;
+      return writeLine(`MOVE ${ix} ${iy}`, true);
+    },
+    mouseButton: (btn, action) => {
+      explicitlyStopped = false;
+      const pfx = btn === 'right' ? 'RIGHT' : btn === 'middle' ? 'MIDDLE' : 'LEFT';
+      if (action === 'down') {
+        heldMouseButtons.add(btn);
+        return writeLine(`${pfx}DOWN`, true);
+      }
+      if (action === 'up') {
+        heldMouseButtons.delete(btn);
+        return writeLine(`${pfx}UP`, true);
+      }
+      if (action === 'dblclick') return writeLine('DBLCLICK', true);
+      return writeLine(`${pfx}CLICK`, true);
+    },
+    wheel: (dy, dx = 0) => {
+      explicitlyStopped = false;
+      const iy = Math.max(-2400, Math.min(2400, Math.round(dy || 0)));
+      const ix = Math.max(-2400, Math.min(2400, Math.round(dx || 0)));
+      if (iy !== 0) writeLine(`WHEEL ${iy}`, true);
+      if (ix !== 0) writeLine(`HWHEEL ${ix}`, true);
+      return true;
+    },
+    key: (keyName, action = 'tap') => {
+      explicitlyStopped = false;
+      const vk = resolveServerVk(keyName);
+      if (vk == null) return false;
+      const low = String(keyName || '').trim().toLowerCase();
+      const mod = low === 'control' ? 'ctrl' : low;
+      if (action === 'down') {
+        if (mod === 'shift' || mod === 'ctrl' || mod === 'alt') heldModifiers.add(mod);
+        return writeLine(`KEYDOWN ${vk}`, true);
+      }
+      if (action === 'up') {
+        if (mod === 'shift' || mod === 'ctrl' || mod === 'alt') heldModifiers.delete(mod);
+        return writeLine(`KEYUP ${vk}`, true);
+      }
+      return writeLine(`KEYTAP ${vk}`, true);
+    },
+    combo: (mods, keyName) => {
+      explicitlyStopped = false;
+      const targetVk = resolveServerVk(keyName);
+      if (targetVk == null) return false;
+      const temps: number[] = [];
+      for (const m of mods || []) {
+        const low = String(m || '').toLowerCase();
+        const mod = low === 'control' ? 'ctrl' : low;
+        if (mod !== 'shift' && mod !== 'ctrl' && mod !== 'alt') continue;
+        const vk = resolveServerVk(mod);
+        if (vk != null && !heldModifiers.has(mod)) {
+          writeLine(`KEYDOWN ${vk}`, true);
+          temps.push(vk);
+        }
+      }
+      writeLine(`KEYTAP ${targetVk}`, true);
+      for (let i = temps.length - 1; i >= 0; i--) {
+        writeLine(`KEYUP ${temps[i]}`, true);
+      }
+      return true;
+    },
+    getStatus: status,
+  };
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -527,6 +946,524 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     }
   );
 
+  // ── Mobile Controller (Zero-Lag Coalesced Mouse + Mouse DPI + App-Only Voice) ──
+  const g = globalThis as unknown as { __rapidNativeMouseBridge?: NativeMouseBridgeLike };
+  const hasNativeBridge = Boolean(g.__rapidNativeMouseBridge) || process.platform === 'win32';
+  const mouseBridge: NativeMouseBridgeLike = g.__rapidNativeMouseBridge ?? createStandaloneBridge();
+  const controllerSockets = new Set<WebSocket>();
+  const studioSockets = new Set<WebSocket>();
+  const wsAlive = new WeakMap<WebSocket, boolean>();
+
+  const getCertsDir = (): string => {
+    const base =
+      process.env.RAPID_USER_DATA_DIR && process.env.RAPID_USER_DATA_DIR.trim()
+        ? process.env.RAPID_USER_DATA_DIR.trim()
+        : path.resolve(process.cwd(), '.rapid-certs');
+    return path.join(base, 'certs');
+  };
+
+  const getRapidSettingsDiskPath = (): string | null => {
+    if (process.env.RAPID_USER_DATA_DIR && process.env.RAPID_USER_DATA_DIR.trim()) {
+      return path.join(process.env.RAPID_USER_DATA_DIR.trim(), 'rapid_settings.json');
+    }
+    return null;
+  };
+
+  const readStudioLayoutFromDisk = (): ControllerStudioItem[] => {
+    try {
+      const p = getRapidSettingsDiskPath();
+      if (!p || !fs.existsSync(p)) return DEFAULT_CONTROLLER_STUDIO_ITEMS.map((i) => ({ ...i }));
+      const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as {
+        studioSettings?: { controllerStudioLayout?: unknown };
+      };
+      return normalizeControllerStudioLayout(raw?.studioSettings?.controllerStudioLayout);
+    } catch {
+      return DEFAULT_CONTROLLER_STUDIO_ITEMS.map((i) => ({ ...i }));
+    }
+  };
+
+  const persistStudioLayoutToDisk = (items: ControllerStudioItem[]) => {
+    try {
+      const p = getRapidSettingsDiskPath();
+      if (!p) return;
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      let current: Record<string, unknown> = {};
+      if (fs.existsSync(p)) {
+        try {
+          current = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
+        } catch {
+          current = {};
+        }
+      }
+      const prevSettings =
+        current.studioSettings && typeof current.studioSettings === 'object'
+          ? (current.studioSettings as Record<string, unknown>)
+          : {};
+      const next = {
+        ...current,
+        studioSettings: {
+          ...prevSettings,
+          controllerStudioLayout: items,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      fs.writeFileSync(p, JSON.stringify(next, null, 2), 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+  };
+
+  const ensureSelfSignedCert = async (lanIps: string[]): Promise<{ key: string; cert: string } | null> => {
+    try {
+      const dir = getCertsDir();
+      const keyPath = path.join(dir, 'controller-key.pem');
+      const certPath = path.join(dir, 'controller-cert.pem');
+      const metaPath = path.join(dir, 'controller-ips.json');
+      const desiredIps = Array.from(new Set(['127.0.0.1', ...lanIps.filter(Boolean)])).sort();
+      const desiredSig = desiredIps.join(',');
+
+      if (fs.existsSync(keyPath) && fs.existsSync(certPath) && fs.existsSync(metaPath)) {
+        try {
+          const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as { sig?: string; createdAt?: number };
+          const ageDays = meta.createdAt ? (Date.now() - meta.createdAt) / 86400000 : 999;
+          if (meta.sig === desiredSig && ageDays < 300) {
+            return {
+              key: fs.readFileSync(keyPath, 'utf8'),
+              cert: fs.readFileSync(certPath, 'utf8'),
+            };
+          }
+        } catch {
+          // regenerate below
+        }
+      }
+
+      const altNames: Array<{ type: 2; value: string } | { type: 7; ip: string }> = [
+        { type: 2, value: 'localhost' },
+        ...desiredIps.map((ip) => ({ type: 7 as const, ip })),
+      ];
+      const pems = await Promise.resolve(
+        selfsigned.generate(
+          [{ name: 'commonName', value: 'RapidAlbum Studio Controller' }],
+          {
+            keySize: 2048,
+            notAfterDate: new Date(Date.now() + 365 * 86400000),
+            algorithm: 'sha256',
+            extensions: [
+              { name: 'basicConstraints', cA: false },
+              { name: 'keyUsage', keyCertSign: false, digitalSignature: true, keyEncipherment: true },
+              { name: 'extKeyUsage', serverAuth: true },
+              { name: 'subjectAltName', altNames },
+            ],
+          }
+        )
+      );
+      if (!pems?.private || !pems?.cert) return null;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(keyPath, pems.private, { encoding: 'utf8', mode: 0o600 });
+      fs.writeFileSync(certPath, pems.cert, { encoding: 'utf8', mode: 0o644 });
+      fs.writeFileSync(metaPath, JSON.stringify({ sig: desiredSig, createdAt: Date.now() }), 'utf8');
+      console.log('[Controller HTTPS] Generated self-signed cert in:', dir);
+      return { key: pems.private, cert: pems.cert };
+    } catch (err) {
+      console.warn('[Controller HTTPS] Failed to generate cert:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  };
+
+  let controllerConfig: {
+    mouseDpi: number;
+    pointerAcceleration: boolean;
+    voice: {
+      enablePhoneMic: boolean;
+      language: string;
+      commands: unknown[];
+    };
+    studioLayout: ControllerStudioItem[];
+  } = {
+    mouseDpi: 1200,
+    pointerAcceleration: true,
+    voice: {
+      enablePhoneMic: true,
+      language: 'en-IN',
+      commands: [],
+    },
+    studioLayout: readStudioLayoutFromDisk(),
+  };
+  let loadedLayoutsSummary: Array<{ id: string; name: string; count?: number }> = [];
+  let latestPreviewJpeg = '';
+
+  // Coalesced mouse move accumulator (prevents stale packet queue & PC lag!)
+  let pendingMoveDx = 0;
+  let pendingMoveDy = 0;
+  let moveFlushScheduled: NodeJS.Timeout | null = null;
+  const flushCoalescedMove = () => {
+    moveFlushScheduled = null;
+    if (pendingMoveDx === 0 && pendingMoveDy === 0) return;
+    const dx = Math.round(pendingMoveDx);
+    const dy = Math.round(pendingMoveDy);
+    pendingMoveDx = 0;
+    pendingMoveDy = 0;
+    if (dx === 0 && dy === 0) return;
+    if (!mouseBridge.getStatus().running) mouseBridge.start();
+    mouseBridge.move(dx, dy);
+  };
+  const enqueueMoveDelta = (dx: number, dy: number) => {
+    pendingMoveDx += dx;
+    pendingMoveDy += dy;
+    if (!moveFlushScheduled) {
+      moveFlushScheduled = setTimeout(flushCoalescedMove, 8);
+    }
+  };
+
+  const buildControllerState = () => {
+    const st = mouseBridge.getStatus();
+    return {
+      ...st,
+      hasNativeBridge,
+      connectedCount: controllerSockets.size,
+      studioConnectedCount: studioSockets.size,
+      mouseDpi: controllerConfig.mouseDpi,
+      pointerAcceleration: controllerConfig.pointerAcceleration,
+    };
+  };
+
+  const broadcastToSet = (targets: Set<WebSocket>, payload: string) => {
+    for (const sock of targets) {
+      if (sock.readyState === WebSocket.OPEN) {
+        try {
+          sock.send(payload);
+        } catch {
+          // ignore broken socket
+        }
+      }
+    }
+  };
+
+  const broadcastControllerState = () => {
+    const payload = JSON.stringify({ t: 'state', ...buildControllerState() });
+    broadcastToSet(controllerSockets, payload);
+  };
+
+  const broadcastControllerConfig = () => {
+    const payload = JSON.stringify({
+      t: 'config',
+      ...controllerConfig,
+      loadedLayouts: loadedLayoutsSummary,
+      httpsPort: getActiveHttpsPort(),
+    });
+    broadcastToSet(controllerSockets, payload);
+  };
+
+  const broadcastStudioLayoutToStudio = (items: ControllerStudioItem[]) => {
+    const payload = JSON.stringify({ t: 'studio_layout', items, ts: Date.now() });
+    broadcastToSet(studioSockets, payload);
+  };
+
+  const relayVoiceToStudio = (msg: Record<string, unknown>) => {
+    const payload = JSON.stringify({
+      t: 'voice',
+      action: String(msg.action || ''),
+      transcript: String(msg.transcript || ''),
+      count: typeof msg.count === 'number' ? msg.count : undefined,
+      side: msg.side === 'left' || msg.side === 'right' ? msg.side : undefined,
+      rounded: typeof msg.rounded === 'boolean' ? msg.rounded : undefined,
+      stroke: typeof msg.stroke === 'boolean' ? msg.stroke : undefined,
+      layoutId: typeof msg.layoutId === 'string' ? msg.layoutId : undefined,
+      ruleId: typeof msg.ruleId === 'string' ? msg.ruleId : undefined,
+      ts: Date.now(),
+    });
+    console.log('[Voice Command → Studio]', msg.action, '|', msg.transcript);
+    broadcastToSet(studioSockets, payload);
+  };
+
+  const applyControllerEvent = (msg: Record<string, unknown>): { broadcast: boolean } => {
+    const type = String(msg.t || msg.type || '');
+    if (type === 'm' || type === 'move') {
+      const dx = Number(msg.dx) || 0;
+      const dy = Number(msg.dy) || 0;
+      if (dx !== 0 || dy !== 0) enqueueMoveDelta(dx, dy);
+      return { broadcast: false };
+    }
+    if (type === 'voice') {
+      relayVoiceToStudio(msg);
+      return { broadcast: false };
+    }
+    if (type !== 'ping') {
+      console.log('[Controller Input]', msg);
+    }
+    if (type === 'w' || type === 'wheel') {
+      const dy = Number(msg.dy) || 0;
+      const dx = Number(msg.dx) || 0;
+      if (!mouseBridge.getStatus().running) mouseBridge.start();
+      mouseBridge.wheel(dy, dx);
+      return { broadcast: false };
+    }
+    if (type === 'c' || type === 'click' || type === 'mouse') {
+      const rawBtn = String(msg.btn || msg.button || 'left');
+      const btn: 'left' | 'right' | 'middle' =
+        rawBtn === 'right' || rawBtn === 'middle' ? rawBtn : 'left';
+      const rawKind = String(msg.kind || msg.action || 'click');
+      const kind: 'down' | 'up' | 'click' | 'dblclick' =
+        rawKind === 'down' || rawKind === 'up' || rawKind === 'dblclick' ? rawKind : 'click';
+      // Flush any queued delta first so clicks hit the exact final cursor position!
+      flushCoalescedMove();
+      if (!mouseBridge.getStatus().running) mouseBridge.start();
+      mouseBridge.mouseButton(btn, kind);
+      return { broadcast: kind === 'down' || kind === 'up' };
+    }
+    if (type === 'k' || type === 'key') {
+      const key = String(msg.key || '').trim();
+      if (!key) return { broadcast: false };
+      const rawAction = String(msg.action || 'tap');
+      const action: 'down' | 'up' | 'tap' =
+        rawAction === 'down' || rawAction === 'up' ? rawAction : 'tap';
+      if (!mouseBridge.getStatus().running) mouseBridge.start();
+      mouseBridge.key(key, action);
+      const low = key.toLowerCase();
+      return { broadcast: low === 'shift' || low === 'ctrl' || low === 'control' || low === 'alt' };
+    }
+    if (type === 'cb' || type === 'combo') {
+      const mods = Array.isArray(msg.mods) ? msg.mods.map((m) => String(m)) : [];
+      const key = String(msg.key || '').trim();
+      if (!key) return { broadcast: false };
+      if (!mouseBridge.getStatus().running) mouseBridge.start();
+      mouseBridge.combo(mods, key);
+      return { broadcast: false };
+    }
+    if (type === 'mode') {
+      mouseBridge.setMode(msg.mode === 'studio' ? 'studio' : 'pc');
+      return { broadcast: true };
+    }
+    if (type === 'dpi') {
+      const nextDpi = Math.max(400, Math.min(2400, Math.round(Number(msg.dpi) || 1200)));
+      controllerConfig = { ...controllerConfig, mouseDpi: nextDpi };
+      broadcastControllerConfig();
+      return { broadcast: true };
+    }
+    if (type === 'studio_layout') {
+      const nextLayout = normalizeControllerStudioLayout(msg.items);
+      controllerConfig = { ...controllerConfig, studioLayout: nextLayout };
+      persistStudioLayoutToDisk(nextLayout);
+      broadcastControllerConfig();
+      broadcastStudioLayoutToStudio(nextLayout);
+      return { broadcast: false };
+    }
+    if (type === 'rel' || type === 'release_all') {
+      mouseBridge.releaseAll();
+      return { broadcast: true };
+    }
+    return { broadcast: false };
+  };
+
+  app.get('/controller', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(getControllerHtml());
+  });
+
+  let actualPort = PORT;
+  let actualHttpsPort = 0;
+  let httpServerRef: http.Server | null = null;
+  let httpsServerRef: https.Server | null = null;
+  const getActivePort = (): number => {
+    const addr = httpServerRef?.address();
+    if (addr && typeof addr === 'object' && typeof addr.port === 'number' && addr.port > 0) {
+      return addr.port;
+    }
+    return actualPort;
+  };
+  const getActiveHttpsPort = (): number => {
+    const addr = httpsServerRef?.address();
+    if (addr && typeof addr === 'object' && typeof addr.port === 'number' && addr.port > 0) {
+      return addr.port;
+    }
+    return actualHttpsPort;
+  };
+
+  app.get('/api/controller/info', async (req: Request, res: Response) => {
+    try {
+      const livePort = getActivePort();
+      const liveHttpsPort = getActiveHttpsPort();
+      const hasHttps = liveHttpsPort > 0;
+      const preferHttp = String(req.query.protocol || '').toLowerCase() === 'http';
+      const detected = getLanIpv4Interfaces();
+      const interfaces = detected.map((item) => {
+        const httpUrl = `http://${item.address}:${livePort}/controller`;
+        const httpsUrl = hasHttps ? `https://${item.address}:${liveHttpsPort}/controller` : '';
+        return {
+          name: item.name,
+          address: item.address,
+          url: hasHttps && !preferHttp ? httpsUrl : httpUrl,
+          httpUrl,
+          httpsUrl: httpsUrl || undefined,
+        };
+      });
+      const urls = interfaces.map((i) => i.url);
+
+      const requestedIp = String(req.query.ip || '').trim();
+      const isRequestedValid = requestedIp.length > 0 && isValidLanIpv4(requestedIp);
+
+      const hostHeader = String(req.headers.host || '').split(':')[0].trim();
+      const fallbackHost = isValidLanIpv4(hostHeader) ? hostHeader : '';
+
+      const selectedIp = isRequestedValid
+        ? requestedIp
+        : interfaces[0]?.address || fallbackHost || '';
+
+      const targetIp = selectedIp || '127.0.0.1';
+      const httpUrl = `http://${targetIp}:${livePort}/controller`;
+      const httpsUrl = hasHttps ? `https://${targetIp}:${liveHttpsPort}/controller` : '';
+      const primaryUrl = hasHttps && !preferHttp ? httpsUrl : httpUrl;
+
+      const qrDataUrl = await QRCode.toDataURL(primaryUrl, {
+        width: 240,
+        margin: 1,
+        color: { dark: '#0d0e11', light: '#ffffff' },
+      });
+
+      res.json({
+        ...buildControllerState(),
+        port: livePort,
+        httpsPort: liveHttpsPort,
+        hasHttps,
+        httpUrl,
+        httpsUrl: httpsUrl || null,
+        selectedIp,
+        interfaces,
+        primaryUrl,
+        urls: urls.length > 0 ? urls : [primaryUrl],
+        qrDataUrl,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/controller/start', (_req: Request, res: Response) => {
+    mouseBridge.start();
+    broadcastControllerState();
+    res.json({ ok: true, ...buildControllerState() });
+  });
+
+  app.post('/api/controller/stop', (_req: Request, res: Response) => {
+    mouseBridge.stop();
+    broadcastControllerState();
+    res.json({ ok: true, ...buildControllerState() });
+  });
+
+  app.post('/api/controller/mode', (req: Request, res: Response) => {
+    const nextMode = req.body?.mode === 'studio' ? 'studio' : 'pc';
+    mouseBridge.setMode(nextMode);
+    broadcastControllerState();
+    res.json({ ok: true, ...buildControllerState() });
+  });
+
+  app.post('/api/controller/release-all', (_req: Request, res: Response) => {
+    mouseBridge.releaseAll();
+    broadcastControllerState();
+    res.json({ ok: true, ...buildControllerState() });
+  });
+
+  const handleControllerInputHttp = (req: Request, res: Response) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const result = applyControllerEvent(body);
+      if (result.broadcast) broadcastControllerState();
+      res.json({ ok: true, ...buildControllerState() });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  app.post('/api/controller/input', handleControllerInputHttp);
+  app.post('/api/controller/event', handleControllerInputHttp);
+
+  app.get('/api/controller/config', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      ...controllerConfig,
+      loadedLayouts: loadedLayoutsSummary,
+      httpsPort: getActiveHttpsPort(),
+      httpPort: getActivePort(),
+    });
+  });
+
+  app.post('/api/controller/config', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    if (body.mouseDpi !== undefined) {
+      controllerConfig.mouseDpi = Math.max(400, Math.min(2400, Math.round(Number(body.mouseDpi) || 1200)));
+    }
+    if (typeof body.pointerAcceleration === 'boolean') {
+      controllerConfig.pointerAcceleration = body.pointerAcceleration;
+    }
+    if (body.voice && typeof body.voice === 'object') {
+      const v = body.voice as Record<string, unknown>;
+      controllerConfig.voice = {
+        enablePhoneMic: v.enablePhoneMic !== false,
+        language: typeof v.language === 'string' ? v.language : 'en-IN',
+        commands: Array.isArray(v.commands) ? v.commands : controllerConfig.voice.commands,
+      };
+    }
+    if (Array.isArray(body.studioLayout)) {
+      controllerConfig.studioLayout = normalizeControllerStudioLayout(body.studioLayout);
+      persistStudioLayoutToDisk(controllerConfig.studioLayout);
+    }
+    broadcastControllerConfig();
+    broadcastControllerState();
+    res.json({
+      ok: true,
+      ...controllerConfig,
+      loadedLayouts: loadedLayoutsSummary,
+      httpsPort: getActiveHttpsPort(),
+    });
+  });
+
+  app.post('/api/controller/studio-layout', (req: Request, res: Response) => {
+    const items = normalizeControllerStudioLayout((req.body as { items?: unknown })?.items);
+    controllerConfig.studioLayout = items;
+    persistStudioLayoutToDisk(items);
+    broadcastControllerConfig();
+    broadcastStudioLayoutToStudio(items);
+    res.json({ ok: true, studioLayout: items });
+  });
+
+  app.post('/api/controller/layouts', (req: Request, res: Response) => {
+    const raw = (req.body as { layouts?: unknown })?.layouts;
+    if (Array.isArray(raw)) {
+      loadedLayoutsSummary = raw
+        .slice(0, 40)
+        .map((it) => {
+          const obj = it && typeof it === 'object' ? (it as Record<string, unknown>) : {};
+          return {
+            id: String(obj.id || ''),
+            name: String(obj.name || '').slice(0, 60),
+            count: typeof obj.count === 'number' ? obj.count : undefined,
+          };
+        })
+        .filter((it) => it.id && it.name);
+      broadcastControllerConfig();
+    }
+    res.json({ ok: true, count: loadedLayoutsSummary.length });
+  });
+
+  app.post('/api/controller/voice', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    relayVoiceToStudio(body);
+    res.json({ ok: true, delivered: studioSockets.size });
+  });
+
+  app.post('/api/controller/preview', (req: Request, res: Response) => {
+    const jpeg = String(req.body?.jpeg || '');
+    if (jpeg.startsWith('data:image/jpeg;base64,') && jpeg.length < 400000) {
+      latestPreviewJpeg = jpeg;
+      broadcastToSet(controllerSockets, JSON.stringify({ t: 'preview', jpeg }));
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/controller/preview', (_req: Request, res: Response) => {
+    res.json({ jpeg: latestPreviewJpeg || null });
+  });
+
   if (isProd) {
     // Installed .exe aur local dist dono ke liye sahi path
     const baseDir = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
@@ -547,9 +1484,274 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`RapidAlbum Studio server running on http://0.0.0.0:${PORT}`);
+  const httpServer = http.createServer(app);
+  httpServerRef = httpServer;
+  const wss = new WebSocketServer({ noServer: true });
+
+  const handleWsUpgrade = (
+    req: http.IncomingMessage,
+    socket: import('node:stream').Duplex,
+    head: Buffer
+  ) => {
+    try {
+      const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      if (parsed.pathname !== '/ws/controller') return;
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    } catch {
+      socket.destroy();
+    }
+  };
+  httpServer.on('upgrade', handleWsUpgrade);
+
+  const heartbeat = setInterval(() => {
+    for (const sock of wss.clients) {
+      if (wsAlive.get(sock) === false) {
+        try {
+          sock.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      wsAlive.set(sock, false);
+      try {
+        sock.ping();
+      } catch {
+        // ignore
+      }
+    }
+  }, 15000);
+
+  wss.on('close', () => {
+    clearInterval(heartbeat);
   });
+
+  wss.on('connection', (sock, req) => {
+    const reqUrl = new URL(req.url || '/ws/controller', 'http://127.0.0.1');
+    const role = reqUrl.searchParams.get('role') || 'phone';
+    wsAlive.set(sock, true);
+
+    if (role === 'studio') {
+      studioSockets.add(sock);
+      try {
+        sock.send(JSON.stringify({ t: 'state', ...buildControllerState() }));
+      } catch {
+        // ignore
+      }
+      broadcastControllerState();
+      sock.on('pong', () => wsAlive.set(sock, true));
+      sock.on('message', (raw) => {
+        wsAlive.set(sock, true);
+        try {
+          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+          if (msg.t === 'ping' && sock.readyState === WebSocket.OPEN) {
+            sock.send(JSON.stringify({ t: 'state', ...buildControllerState() }));
+          }
+        } catch {
+          // ignore
+        }
+      });
+      const onStudioClose = () => {
+        studioSockets.delete(sock);
+        broadcastControllerState();
+      };
+      sock.on('close', onStudioClose);
+      sock.on('error', onStudioClose);
+      return;
+    }
+
+    controllerSockets.add(sock);
+    if (!mouseBridge.getStatus().running) {
+      mouseBridge.start();
+    }
+
+    try {
+      sock.send(JSON.stringify({ t: 'state', ...buildControllerState() }));
+      sock.send(
+        JSON.stringify({
+          t: 'config',
+          ...controllerConfig,
+          loadedLayouts: loadedLayoutsSummary,
+          httpsPort: getActiveHttpsPort(),
+        })
+      );
+      if (latestPreviewJpeg) {
+        sock.send(JSON.stringify({ t: 'preview', jpeg: latestPreviewJpeg }));
+      }
+    } catch {
+      // ignore
+    }
+    broadcastControllerState();
+
+    sock.on('pong', () => {
+      wsAlive.set(sock, true);
+    });
+
+    sock.on('message', (raw) => {
+      wsAlive.set(sock, true);
+      try {
+        const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+        if (msg.t === 'ping') {
+          if (sock.readyState === WebSocket.OPEN) {
+            sock.send(JSON.stringify({ t: 'state', ...buildControllerState() }));
+          }
+          return;
+        }
+        const { broadcast } = applyControllerEvent(msg);
+        if (broadcast) broadcastControllerState();
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    const handleDisconnect = () => {
+      controllerSockets.delete(sock);
+      if (controllerSockets.size === 0) {
+        pendingMoveDx = 0;
+        pendingMoveDy = 0;
+        if (moveFlushScheduled) {
+          clearTimeout(moveFlushScheduled);
+          moveFlushScheduled = null;
+        }
+        // Auto-release all held Shift/Ctrl/Alt & mouse buttons when phone disconnects
+        mouseBridge.releaseAll();
+      }
+      broadcastControllerState();
+    };
+
+    sock.on('close', handleDisconnect);
+    sock.on('error', handleDisconnect);
+  });
+
+  let closed = false;
+  const closeServerCleanly = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    try {
+      mouseBridge.releaseAll();
+    } catch {
+      // ignore
+    }
+    try {
+      for (const sock of wss.clients) {
+        try {
+          sock.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wss.close();
+    } catch {
+      // ignore
+    }
+    try {
+      const s = httpServer as http.Server & { closeAllConnections?: () => void };
+      s.closeAllConnections?.();
+      httpServer.close();
+    } catch {
+      // ignore
+    }
+    try {
+      if (httpsServerRef) {
+        const hs = httpsServerRef as https.Server & { closeAllConnections?: () => void };
+        hs.closeAllConnections?.();
+        httpsServerRef.close();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const serverGlobals = globalThis as unknown as {
+    __rapidActivePort?: number;
+    __rapidHttpsPort?: number;
+    __rapidCloseServer?: () => void;
+  };
+  serverGlobals.__rapidCloseServer = closeServerCleanly;
+
+  const startHttpsCompanion = async (baseHttpPort: number) => {
+    try {
+      const lanIps = getLanIpv4Interfaces().map((i) => i.address);
+      const creds = await ensureSelfSignedCert(lanIps);
+      if (!creds) return;
+      const httpsServer = https.createServer({ key: creds.key, cert: creds.cert }, app);
+      httpsServerRef = httpsServer;
+      httpsServer.on('upgrade', handleWsUpgrade);
+
+      const listenHttps = (candidate: number, maxPort = 3999) => {
+        const onErr = (err: NodeJS.ErrnoException) => {
+          httpsServer.off('error', onErr);
+          if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+            if (candidate > 0 && candidate < maxPort) {
+              listenHttps(candidate + 1, maxPort);
+              return;
+            }
+            if (candidate !== 0) {
+              listenHttps(0, maxPort);
+              return;
+            }
+          }
+          console.warn('[Controller HTTPS] Listen error:', err.message);
+        };
+        httpsServer.once('error', onErr);
+        httpsServer.listen(candidate, '0.0.0.0', () => {
+          httpsServer.off('error', onErr);
+          const addr = httpsServer.address();
+          actualHttpsPort =
+            addr && typeof addr === 'object' && typeof addr.port === 'number'
+              ? addr.port
+              : candidate;
+          serverGlobals.__rapidHttpsPort = actualHttpsPort;
+          console.log(`RapidAlbum Studio HTTPS Controller running on https://0.0.0.0:${actualHttpsPort}/controller`);
+          broadcastControllerConfig();
+        });
+      };
+
+      const startCandidate = baseHttpPort >= 1024 && baseHttpPort < 3999 ? baseHttpPort + 1 : 3443;
+      listenHttps(startCandidate, 3999);
+    } catch (err) {
+      console.warn('[Controller HTTPS] Companion skipped:', err instanceof Error ? err.message : err);
+    }
+  };
+
+  const listenWithFallback = (candidatePort: number, maxPort = 3999) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      httpServer.off('error', onError);
+      if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        if (candidatePort > 0 && candidatePort < maxPort) {
+          listenWithFallback(candidatePort + 1, maxPort);
+          return;
+        }
+        if (candidatePort !== 0) {
+          listenWithFallback(0, maxPort);
+          return;
+        }
+      }
+      console.error('Server listen error:', err);
+    };
+
+    httpServer.once('error', onError);
+    httpServer.listen(candidatePort, '0.0.0.0', () => {
+      httpServer.off('error', onError);
+      const addr = httpServer.address();
+      actualPort =
+        addr && typeof addr === 'object' && typeof addr.port === 'number'
+          ? addr.port
+          : candidatePort;
+      process.env.PORT = String(actualPort);
+      serverGlobals.__rapidActivePort = actualPort;
+      console.log(`RapidAlbum Studio server running on http://0.0.0.0:${actualPort}`);
+      void startHttpsCompanion(actualPort);
+    });
+  };
+
+  listenWithFallback(PORT, 3999);
+
+  process.once('SIGTERM', closeServerCleanly);
+  process.once('SIGINT', closeServerCleanly);
 }
 
 createApp();

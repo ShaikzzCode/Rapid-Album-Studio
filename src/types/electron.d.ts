@@ -74,6 +74,34 @@ export interface RapidElectronBridge {
   onSplitImagesState: (cb: (state: unknown) => void) => () => void;
   onSplitImagesAction: (cb: (action: unknown) => void) => () => void;
   onSplitImagesClosed: (cb: () => void) => () => void;
+  controllerStatus?: () => Promise<ControllerBridgeStatus>;
+  controllerStart?: () => Promise<ControllerBridgeStatus>;
+  controllerStop?: () => Promise<ControllerBridgeStatus>;
+  controllerSetMode?: (mode: 'pc' | 'studio') => Promise<ControllerBridgeStatus>;
+  controllerReleaseKeys?: () => Promise<ControllerBridgeStatus>;
+  loadAppSettings?: () => Promise<RapidDiskSettings | null>;
+  saveAppSettings?: (
+    patch: Partial<RapidDiskSettings>
+  ) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
+}
+
+export interface RapidDiskSettings {
+  studioSettings?: Record<string, unknown>;
+  randomBg?: boolean;
+  exportDir?: string;
+  thumbSize?: number;
+  updatedAt?: number;
+}
+
+export interface ControllerBridgeStatus {
+  running: boolean;
+  ready: boolean;
+  mode: 'pc' | 'studio';
+  isWindows: boolean;
+  platform: string;
+  heldModifiers: string[];
+  heldMouseButtons: string[];
+  lastError: string | null;
 }
 
 declare global {

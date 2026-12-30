@@ -41,6 +41,11 @@ import {
   SHEET_SPECS,
 } from './data/demoLibrary';
 import {
+  DEFAULT_VOICE_SETTINGS,
+  matchVoiceCommand,
+} from './data/defaultVoiceCommands';
+import { normalizeControllerStudioLayout } from './data/defaultControllerStudio';
+import {
   apiMoveFiles,
   apiPickFolder,
   apiSavePsdDialog,
@@ -103,6 +108,7 @@ import { HomeScreen } from './components/HomeScreen';
 import { AutoAlbumModal } from './components/AutoAlbumModal';
 import { PdfConverterModal } from './components/PdfConverterModal';
 import { WorkRecordsModal } from './components/WorkRecordsModal';
+import { MobileControllerModal } from './components/MobileControllerModal';
 import type { SplitImagesAction, SplitImagesPayload } from './components/SplitImagesWindow';
 import { appendWorkRecord } from './utils/workRecords';
 import { PFixInteractiveTool } from './components/PFixPanel';
@@ -505,6 +511,15 @@ export default function App() {
         defaultImages: '',
       },
       uiFontSize: 13,
+      mouseDpi: 1200,
+      pointerAcceleration: true,
+      controllerPort: 3000,
+      controllerAutoStart: true,
+      defaultSheetWidth: 36,
+      defaultSheetHeight: 12,
+      defaultSheetDpi: 250,
+      randomBg: true,
+      voice: DEFAULT_VOICE_SETTINGS,
     };
     try {
       const raw = localStorage.getItem('rapidalbum_studio_settings');
@@ -521,6 +536,45 @@ export default function App() {
             typeof parsed.uiFontSize === 'number'
               ? Math.max(10, Math.min(18, Math.round(parsed.uiFontSize)))
               : 13,
+          mouseDpi:
+            typeof parsed.mouseDpi === 'number'
+              ? Math.max(400, Math.min(2400, Math.round(parsed.mouseDpi)))
+              : 1200,
+          pointerAcceleration: parsed.pointerAcceleration !== false,
+          controllerPort:
+            typeof parsed.controllerPort === 'number' && parsed.controllerPort >= 1024
+              ? Math.round(parsed.controllerPort)
+              : 3000,
+          controllerAutoStart: parsed.controllerAutoStart !== false,
+          defaultSheetWidth:
+            typeof parsed.defaultSheetWidth === 'number' && parsed.defaultSheetWidth > 0
+              ? parsed.defaultSheetWidth
+              : 36,
+          defaultSheetHeight:
+            typeof parsed.defaultSheetHeight === 'number' && parsed.defaultSheetHeight > 0
+              ? parsed.defaultSheetHeight
+              : 12,
+          defaultSheetDpi:
+            typeof parsed.defaultSheetDpi === 'number' && parsed.defaultSheetDpi >= 72
+              ? Math.round(parsed.defaultSheetDpi)
+              : 250,
+          randomBg: typeof parsed.randomBg === 'boolean' ? parsed.randomBg : true,
+          voice:
+            parsed.voice && typeof parsed.voice === 'object'
+              ? {
+                  enablePhoneMic: parsed.voice.enablePhoneMic !== false,
+                  enablePcMic: Boolean(parsed.voice.enablePcMic),
+                  language:
+                    parsed.voice.language === 'hi-IN' || parsed.voice.language === 'en-US'
+                      ? parsed.voice.language
+                      : 'en-IN',
+                  commands:
+                    Array.isArray(parsed.voice.commands) && parsed.voice.commands.length > 0
+                      ? parsed.voice.commands
+                      : DEFAULT_VOICE_SETTINGS.commands,
+                }
+              : DEFAULT_VOICE_SETTINGS,
+          controllerStudioLayout: normalizeControllerStudioLayout(parsed.controllerStudioLayout),
         };
       }
     } catch {
@@ -535,6 +589,68 @@ export default function App() {
     applyUiFontSize(studioSettings.uiFontSize);
   }, [studioSettings]);
 
+  const persistStudioSettings = useCallback((next: StudioSettings) => {
+    try {
+      localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
+      if (typeof next.randomBg === 'boolean') {
+        localStorage.setItem('rapidalbum_random_bg', next.randomBg ? '1' : '0');
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+    try {
+      void window.rapidElectron?.saveAppSettings?.({
+        studioSettings: next as unknown as Record<string, unknown>,
+        ...(typeof next.randomBg === 'boolean' ? { randomBg: next.randomBg } : {}),
+      });
+    } catch {
+      // ignore IPC errors
+    }
+  }, []);
+
+  const syncControllerConfig = useCallback((settings: StudioSettings) => {
+    try {
+      const voice = settings.voice || DEFAULT_VOICE_SETTINGS;
+      void fetch('/api/controller/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mouseDpi: settings.mouseDpi ?? 1200,
+          pointerAcceleration: settings.pointerAcceleration !== false,
+          voice: {
+            enablePhoneMic: voice.enablePhoneMic !== false,
+            language: voice.language || 'en-IN',
+            commands:
+              Array.isArray(voice.commands) && voice.commands.length > 0
+                ? voice.commands
+                : DEFAULT_VOICE_SETTINGS.commands,
+          },
+          studioLayout: normalizeControllerStudioLayout(settings.controllerStudioLayout),
+        }),
+      }).catch(() => {});
+    } catch {
+      // ignore network errors when controller server is unavailable
+    }
+  }, []);
+
+  // Voice navigation cursor state (strictly in-app; never sends global OS keys)
+  const [voiceStickyMod, setVoiceStickyMod] = useState<'shift' | 'ctrl' | null>(null);
+  const [voiceFocusedPhotoIdx, setVoiceFocusedPhotoIdx] = useState<number>(-1);
+  const [voiceShiftAnchorIdx, setVoiceShiftAnchorIdx] = useState<number | null>(null);
+  const [dockTabSignal, setDockTabSignal] = useState<{
+    tab: 'images' | 'assets' | 'pfix' | 'builder';
+    nonce: number;
+  } | null>(null);
+  const voiceDockActiveRef = useRef<'images' | 'assets' | 'pfix' | 'builder'>('images');
+  const voiceStickyModRef = useRef(voiceStickyMod);
+  voiceStickyModRef.current = voiceStickyMod;
+  const voiceFocusedPhotoIdxRef = useRef(voiceFocusedPhotoIdx);
+  voiceFocusedPhotoIdxRef.current = voiceFocusedPhotoIdx;
+  const voiceShiftAnchorIdxRef = useRef(voiceShiftAnchorIdx);
+  voiceShiftAnchorIdxRef.current = voiceShiftAnchorIdx;
+  const studioSettingsRef = useRef(studioSettings);
+  studioSettingsRef.current = studioSettings;
+
   const [showSplash, setShowSplash] = useState<boolean>(true);
   const showSplashRef = useRef<boolean>(showSplash);
   showSplashRef.current = showSplash;
@@ -547,6 +663,7 @@ export default function App() {
   const [pdfConverterOpen, setPdfConverterOpen] = useState<boolean>(false);
 
   const [workRecordsOpen, setWorkRecordsOpen] = useState<boolean>(false);
+  const [mobileControllerOpen, setMobileControllerOpen] = useState<boolean>(false);
   const [closePromptDocId, setClosePromptDocId] = useState<string | null>(null);
   const [pendingCanvasPsdDrop, setPendingCanvasPsdDrop] = useState<File[] | null>(null);
   const [isPlacingPsdLayers, setIsPlacingPsdLayers] = useState<boolean>(false);
@@ -599,6 +716,7 @@ export default function App() {
   const [selectedClipTarget, setSelectedClipTarget] = useState<'slot' | 'photo'>('slot');
   const [activeGroupKey, setActiveGroupKey] = useState<string | null>(null);
   const [activeGroupIds, setActiveGroupIds] = useState<string[]>([]);
+  const [transformSyncNonce, setTransformSyncNonce] = useState<number>(0);
   const lastClickedLayerIdRef = useRef<string | null>(null);
   const primarySelectedLayerId = selectedLayerIds[selectedLayerIds.length - 1] || null;
 
@@ -1651,16 +1769,13 @@ export default function App() {
       document.documentElement.setAttribute('data-theme', next.theme);
       applyThemeColors(resolveActiveThemeColors(next));
       applyUiFontSize(next.uiFontSize);
-      try {
-        localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
-      } catch {
-        // ignore storage quota errors
-      }
+      persistStudioSettings(next);
+      syncControllerConfig(next);
       // Immediately reload all configured default paths without requiring restart
       loadAllDefaultsRef.current?.(next.defaultPaths, true);
-      pushToast('Studio settings saved & folders synced.', 'success');
+      pushToast('Studio settings saved & synced.', 'success');
     },
-    [pushToast]
+    [persistStudioSettings, pushToast, syncControllerConfig]
   );
 
   const activeThemeColors = useMemo(
@@ -2968,7 +3083,10 @@ export default function App() {
     }
     setTool('transform');
 
-    const selIds = selectedLayerIds;
+    const selIds = selectedLayerIds.length > 0 ? selectedLayerIds : activeGroupIds;
+    if (selectedLayerIds.length === 0 && activeGroupIds.length > 0) {
+      setSelectedLayerIds(activeGroupIds);
+    }
     if (selIds.length === 0) return;
 
     // Fast non-blocking tight alpha trim on raster/merged layers so Ctrl+T hugs visible pixels strictly
@@ -3073,7 +3191,7 @@ export default function App() {
         );
       }
     })();
-  }, [mutateSheet, selectedLayerIds]);
+  }, [activeGroupIds, mutateSheet, selectedLayerIds]);
 
   // Photoshop-style Patch Tool (J): blends clean source pixels into selected loop with soft feather
   const handleApplyPatchTransfer = useCallback(
@@ -5330,7 +5448,56 @@ export default function App() {
           const off = layers.some((x) => x.type === 'background') ? 1 : 0;
           layers.splice(off, 0, l);
         } else if (action === 'flip_h') {
-          if (l.type === 'brush' && l.brushStrokes?.length) {
+          const targetIdList =
+            activeGroupIds.length > 0 && activeGroupIds.includes(id)
+              ? activeGroupIds
+              : selectedLayerIds.length > 1 && selectedLayerIds.includes(id)
+              ? selectedLayerIds
+              : [id];
+          const targets = new Set(targetIdList);
+          const groupLayers = layers.filter((x) => targets.has(x.id) && x.type !== 'background');
+          if (groupLayers.length > 1) {
+            let minX = Infinity;
+            let maxX = -Infinity;
+            for (const gl of groupLayers) {
+              if (gl.type === 'brush' && gl.brushStrokes?.length) {
+                const b = computeBrushLayerBounds(gl.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
+                minX = Math.min(minX, b.x);
+                maxX = Math.max(maxX, b.x + b.width);
+              } else {
+                minX = Math.min(minX, gl.x);
+                maxX = Math.max(maxX, gl.x + gl.width);
+              }
+            }
+            const cx = (minX + maxX) / 2;
+            for (let k = 0; k < layers.length; k++) {
+              const targetL = layers[k];
+              if (!targets.has(targetL.id) || targetL.type === 'background') continue;
+              if (targetL.type === 'brush' && targetL.brushStrokes?.length) {
+                const flippedStrokes = targetL.brushStrokes.map((st) => ({
+                  ...st,
+                  points: st.points.map((p) => ({ x: 2 * cx - p.x, y: p.y })),
+                }));
+                const nb = computeBrushLayerBounds(flippedStrokes, prev.spec.workWidth, prev.spec.workHeight);
+                layers[k] = {
+                  ...targetL,
+                  x: Math.round(nb.x),
+                  y: Math.round(nb.y),
+                  width: Math.max(4, Math.round(nb.width)),
+                  height: Math.max(4, Math.round(nb.height)),
+                  brushStrokes: flippedStrokes,
+                };
+              } else {
+                layers[k] = {
+                  ...targetL,
+                  x: Math.round(2 * cx - (targetL.x + targetL.width)),
+                  rotation: targetL.rotation ? -targetL.rotation : 0,
+                  flipX: !targetL.flipX,
+                  shapeModified: true,
+                };
+              }
+            }
+          } else if (l.type === 'brush' && l.brushStrokes?.length) {
             const b = computeBrushLayerBounds(l.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
             const cx = b.x + b.width / 2;
             layers[idx] = {
@@ -5344,7 +5511,56 @@ export default function App() {
             layers[idx] = { ...l, flipX: !l.flipX };
           }
         } else if (action === 'flip_v') {
-          if (l.type === 'brush' && l.brushStrokes?.length) {
+          const targetIdList =
+            activeGroupIds.length > 0 && activeGroupIds.includes(id)
+              ? activeGroupIds
+              : selectedLayerIds.length > 1 && selectedLayerIds.includes(id)
+              ? selectedLayerIds
+              : [id];
+          const targets = new Set(targetIdList);
+          const groupLayers = layers.filter((x) => targets.has(x.id) && x.type !== 'background');
+          if (groupLayers.length > 1) {
+            let minY = Infinity;
+            let maxY = -Infinity;
+            for (const gl of groupLayers) {
+              if (gl.type === 'brush' && gl.brushStrokes?.length) {
+                const b = computeBrushLayerBounds(gl.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
+                minY = Math.min(minY, b.y);
+                maxY = Math.max(maxY, b.y + b.height);
+              } else {
+                minY = Math.min(minY, gl.y);
+                maxY = Math.max(maxY, gl.y + gl.height);
+              }
+            }
+            const cy = (minY + maxY) / 2;
+            for (let k = 0; k < layers.length; k++) {
+              const targetL = layers[k];
+              if (!targets.has(targetL.id) || targetL.type === 'background') continue;
+              if (targetL.type === 'brush' && targetL.brushStrokes?.length) {
+                const flippedStrokes = targetL.brushStrokes.map((st) => ({
+                  ...st,
+                  points: st.points.map((p) => ({ x: p.x, y: 2 * cy - p.y })),
+                }));
+                const nb = computeBrushLayerBounds(flippedStrokes, prev.spec.workWidth, prev.spec.workHeight);
+                layers[k] = {
+                  ...targetL,
+                  x: Math.round(nb.x),
+                  y: Math.round(nb.y),
+                  width: Math.max(4, Math.round(nb.width)),
+                  height: Math.max(4, Math.round(nb.height)),
+                  brushStrokes: flippedStrokes,
+                };
+              } else {
+                layers[k] = {
+                  ...targetL,
+                  y: Math.round(2 * cy - (targetL.y + targetL.height)),
+                  rotation: targetL.rotation ? -targetL.rotation : 0,
+                  flipY: !targetL.flipY,
+                  shapeModified: true,
+                };
+              }
+            }
+          } else if (l.type === 'brush' && l.brushStrokes?.length) {
             const b = computeBrushLayerBounds(l.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
             const cy = b.y + b.height / 2;
             layers[idx] = {
@@ -5358,10 +5574,39 @@ export default function App() {
             layers[idx] = { ...l, flipY: !l.flipY };
           }
         } else if (action === 'rotate_90' && l.type !== 'background') {
-          const targets =
-            selectedLayerIds.length > 0 && selectedLayerIds.includes(id)
-              ? new Set(selectedLayerIds)
-              : new Set([id]);
+          const targetIdList =
+            activeGroupIds.length > 0 && activeGroupIds.includes(id)
+              ? activeGroupIds
+              : selectedLayerIds.length > 0 && selectedLayerIds.includes(id)
+              ? selectedLayerIds
+              : [id];
+          const targets = new Set(targetIdList);
+          const groupLayers = layers.filter((x) => targets.has(x.id) && x.type !== 'background');
+          const useSharedCenter = groupLayers.length > 1;
+          let sharedCx = 0;
+          let sharedCy = 0;
+          if (useSharedCenter) {
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (const gl of groupLayers) {
+              if (gl.type === 'brush' && gl.brushStrokes?.length) {
+                const b = computeBrushLayerBounds(gl.brushStrokes, prev.spec.workWidth, prev.spec.workHeight);
+                minX = Math.min(minX, b.x);
+                minY = Math.min(minY, b.y);
+                maxX = Math.max(maxX, b.x + b.width);
+                maxY = Math.max(maxY, b.y + b.height);
+              } else {
+                minX = Math.min(minX, gl.x);
+                minY = Math.min(minY, gl.y);
+                maxX = Math.max(maxX, gl.x + gl.width);
+                maxY = Math.max(maxY, gl.y + gl.height);
+              }
+            }
+            sharedCx = (minX + maxX) / 2;
+            sharedCy = (minY + maxY) / 2;
+          }
           for (let k = 0; k < layers.length; k++) {
             const targetL = layers[k];
             if (targets.has(targetL.id) && targetL.type !== 'background') {
@@ -5371,8 +5616,8 @@ export default function App() {
                   prev.spec.workWidth,
                   prev.spec.workHeight
                 );
-                const cx = b.x + b.width / 2;
-                const cy = b.y + b.height / 2;
+                const cx = useSharedCenter ? sharedCx : b.x + b.width / 2;
+                const cy = useSharedCenter ? sharedCy : b.y + b.height / 2;
                 const rotatedStrokes = targetL.brushStrokes.map((st) => ({
                   ...st,
                   points: st.points.map((p) => ({
@@ -5392,6 +5637,18 @@ export default function App() {
                   width: Math.max(4, Math.round(nb.width)),
                   height: Math.max(4, Math.round(nb.height)),
                   brushStrokes: rotatedStrokes,
+                };
+              } else if (useSharedCenter) {
+                const lcx = targetL.x + targetL.width / 2;
+                const lcy = targetL.y + targetL.height / 2;
+                const newLcx = sharedCx - (lcy - sharedCy);
+                const newLcy = sharedCy + (lcx - sharedCx);
+                layers[k] = {
+                  ...targetL,
+                  x: Math.round(newLcx - targetL.width / 2),
+                  y: Math.round(newLcy - targetL.height / 2),
+                  rotation: ((targetL.rotation || 0) + 90) % 360,
+                  shapeModified: true,
                 };
               } else {
                 layers[k] = {
@@ -5621,7 +5878,17 @@ export default function App() {
         } else if (action === 'toggle_clip_mask' && l.type !== 'background') {
           layers[idx] = { ...l, isClippingMask: !l.isClippingMask };
         } else if (action === 'toggle_lock' && l.type !== 'background') {
-          layers[idx] = { ...l, locked: !l.locked };
+          if (activeGroupIds.length > 0 && activeGroupIds.includes(id)) {
+            const nextLocked = !l.locked;
+            const targets = new Set(activeGroupIds);
+            for (let k = 0; k < layers.length; k++) {
+              if (targets.has(layers[k].id) && layers[k].type !== 'background') {
+                layers[k] = { ...layers[k], locked: nextLocked };
+              }
+            }
+          } else {
+            layers[idx] = { ...l, locked: !l.locked };
+          }
         } else if (action === 'rename_clip_h' && l.type !== 'background') {
           // Rename ONLY — never convert layer type or destroy masks!
           layers[idx] = { ...l, name: 'RAPID_CLIP_BOX' };
@@ -5633,8 +5900,12 @@ export default function App() {
         }
         return { ...prev, layers };
       }, true);
+      if (action === 'flip_h' || action === 'flip_v' || action === 'rotate_90') {
+        setTransformSyncNonce((n) => n + 1);
+      }
     },
     [
+      activeGroupIds,
       clipAsSmartObject,
       contextMenu.layerId,
       copiedStyle,
@@ -7242,12 +7513,154 @@ export default function App() {
 
   loadAllDefaultsRef.current = loadAllConfiguredDefaultPaths;
 
-  // Auto-load saved Settings default folders immediately on app startup!
+  // Hydrate permanent disk settings (rapid_settings.json) FIRST so paths, theme, font size,
+  // and Random BG survive port changes and .exe updates, then auto-load default folders.
   useEffect(() => {
     if (autoLoadedDefaultsRef.current) return;
     autoLoadedDefaultsRef.current = true;
-    loadAllConfiguredDefaultPaths(studioSettings.defaultPaths, false);
-  }, [loadAllConfiguredDefaultPaths, studioSettings.defaultPaths]);
+
+    const electronLoad = window.rapidElectron?.loadAppSettings;
+    if (!electronLoad) {
+      loadAllConfiguredDefaultPaths(studioSettings.defaultPaths, false);
+      return;
+    }
+
+    let cancelled = false;
+    let finished = false;
+    void (async () => {
+      try {
+        const disk = await electronLoad();
+        if (cancelled) return;
+        if (disk && typeof disk === 'object') {
+          if (typeof disk.randomBg === 'boolean') {
+            try {
+              localStorage.setItem('rapidalbum_random_bg', disk.randomBg ? '1' : '0');
+            } catch {
+              // ignore
+            }
+          }
+          if (typeof disk.exportDir === 'string' && disk.exportDir.trim()) {
+            try {
+              localStorage.setItem('rapidalbum_export_dir', disk.exportDir.trim());
+            } catch {
+              // ignore
+            }
+          }
+          if (disk.studioSettings && typeof disk.studioSettings === 'object') {
+            const parsed = disk.studioSettings as Partial<StudioSettings>;
+            const merged: StudioSettings = {
+              theme: parsed.theme || studioSettings.theme || 'dark-studio',
+              showTooltips: parsed.showTooltips !== false,
+              defaultPaths: {
+                ...studioSettings.defaultPaths,
+                ...(parsed.defaultPaths || {}),
+              },
+              customThemes: Array.isArray(parsed.customThemes) ? parsed.customThemes : [],
+              customColors: parsed.customColors || undefined,
+              useCustomColors: Boolean(parsed.useCustomColors),
+              uiFontSize:
+                typeof parsed.uiFontSize === 'number'
+                  ? Math.max(10, Math.min(18, Math.round(parsed.uiFontSize)))
+                  : studioSettings.uiFontSize,
+              mouseDpi:
+                typeof parsed.mouseDpi === 'number'
+                  ? Math.max(400, Math.min(2400, Math.round(parsed.mouseDpi)))
+                  : studioSettings.mouseDpi ?? 1200,
+              pointerAcceleration:
+                typeof parsed.pointerAcceleration === 'boolean'
+                  ? parsed.pointerAcceleration
+                  : studioSettings.pointerAcceleration !== false,
+              controllerPort:
+                typeof parsed.controllerPort === 'number' && parsed.controllerPort >= 1024
+                  ? Math.round(parsed.controllerPort)
+                  : studioSettings.controllerPort ?? 3000,
+              controllerAutoStart:
+                typeof parsed.controllerAutoStart === 'boolean'
+                  ? parsed.controllerAutoStart
+                  : studioSettings.controllerAutoStart !== false,
+              defaultSheetWidth:
+                typeof parsed.defaultSheetWidth === 'number' && parsed.defaultSheetWidth > 0
+                  ? parsed.defaultSheetWidth
+                  : studioSettings.defaultSheetWidth ?? 36,
+              defaultSheetHeight:
+                typeof parsed.defaultSheetHeight === 'number' && parsed.defaultSheetHeight > 0
+                  ? parsed.defaultSheetHeight
+                  : studioSettings.defaultSheetHeight ?? 12,
+              defaultSheetDpi:
+                typeof parsed.defaultSheetDpi === 'number' && parsed.defaultSheetDpi >= 72
+                  ? Math.round(parsed.defaultSheetDpi)
+                  : studioSettings.defaultSheetDpi ?? 250,
+              randomBg:
+                typeof parsed.randomBg === 'boolean'
+                  ? parsed.randomBg
+                  : typeof disk.randomBg === 'boolean'
+                  ? disk.randomBg
+                  : studioSettings.randomBg !== false,
+              voice:
+                parsed.voice && typeof parsed.voice === 'object'
+                  ? {
+                      enablePhoneMic: parsed.voice.enablePhoneMic !== false,
+                      enablePcMic: Boolean(parsed.voice.enablePcMic),
+                      language:
+                        parsed.voice.language === 'hi-IN' || parsed.voice.language === 'en-US'
+                          ? parsed.voice.language
+                          : 'en-IN',
+                      commands:
+                        Array.isArray(parsed.voice.commands) && parsed.voice.commands.length > 0
+                          ? parsed.voice.commands
+                          : DEFAULT_VOICE_SETTINGS.commands,
+                    }
+                  : studioSettings.voice || DEFAULT_VOICE_SETTINGS,
+              controllerStudioLayout: normalizeControllerStudioLayout(
+                parsed.controllerStudioLayout ?? studioSettings.controllerStudioLayout
+              ),
+            };
+            setStudioSettings(merged);
+            syncControllerConfig(merged);
+            document.documentElement.setAttribute('data-theme', merged.theme);
+            applyThemeColors(resolveActiveThemeColors(merged));
+            applyUiFontSize(merged.uiFontSize);
+            try {
+              localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(merged));
+              if (typeof merged.randomBg === 'boolean') {
+                localStorage.setItem('rapidalbum_random_bg', merged.randomBg ? '1' : '0');
+              }
+            } catch {
+              // ignore
+            }
+            loadAllDefaultsRef.current?.(merged.defaultPaths, false);
+            return;
+          }
+        }
+
+        // First launch after update: seed rapid_settings.json from localStorage backup
+        const localRandomBg = (() => {
+          try {
+            const r = localStorage.getItem('rapidalbum_random_bg');
+            return r === null ? true : r === '1';
+          } catch {
+            return true;
+          }
+        })();
+        void window.rapidElectron?.saveAppSettings?.({
+          studioSettings: studioSettings as unknown as Record<string, unknown>,
+          randomBg: localRandomBg,
+        });
+        loadAllConfiguredDefaultPaths(studioSettings.defaultPaths, false);
+      } catch {
+        if (!cancelled) {
+          loadAllConfiguredDefaultPaths(studioSettings.defaultPaths, false);
+        }
+      } finally {
+        if (!cancelled) finished = true;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (!finished) autoLoadedDefaultsRef.current = false;
+    };
+  }, [loadAllConfiguredDefaultPaths, studioSettings]);
 
   // Open a specific Asset category folder (native Windows picker in Electron, modal fallback in web)
   const handleOpenAssetsFolder = useCallback(
@@ -7268,11 +7681,7 @@ export default function App() {
                   ...prev,
                   defaultPaths: { ...prev.defaultPaths, [category]: picked.path! },
                 };
-                try {
-                  localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
-                } catch {
-                  // ignore
-                }
+                persistStudioSettings(next);
                 return next;
               });
             }
@@ -7340,23 +7749,25 @@ export default function App() {
 
   // Batch Clip (like Rapid Album.jsx): pair N selected layers with N selected photos in order
   const handleBatchClipSelectedPhotos = useCallback(
-    (photoIds: string[]) => {
+    (photoIds: string[], overrideTargetIds?: string[]) => {
       const uniqueIds = Array.from(new Set(photoIds));
       if (uniqueIds.length === 0) return;
 
+      const targetIds = overrideTargetIds && overrideTargetIds.length > 0 ? overrideTargetIds : selectedLayerIds;
+
       // Single photo with no layer selected falls back cleanly to standard double-click clip
-      if (uniqueIds.length === 1 && selectedLayerIds.length === 0) {
+      if (uniqueIds.length === 1 && targetIds.length === 0) {
         handleDoubleClickPhoto(uniqueIds[0]);
         return;
       }
 
-      if (selectedLayerIds.length === 0) {
+      if (targetIds.length === 0) {
         pushToast('Select target layer(s) in the Layers panel first.', 'warning');
         return;
       }
 
       const targetLayers = sheet.layers.filter(
-        (l) => selectedLayerIds.includes(l.id) && l.type !== 'background'
+        (l) => targetIds.includes(l.id) && l.type !== 'background'
       );
 
       if (targetLayers.length !== uniqueIds.length) {
@@ -7374,7 +7785,7 @@ export default function App() {
       }
 
       // Preserve user layer selection order when matching 1st->1st, 2nd->2nd, ...
-      const orderedTargets = selectedLayerIds
+      const orderedTargets = targetIds
         .map((id) => targetLayers.find((l) => l.id === id))
         .filter((l): l is AlbumLayer => Boolean(l));
 
@@ -8478,6 +8889,547 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeSelectionMask, backgroundColor, brushSettings.color, handleCloseDoc, handleCommitTransform, handleCopySelectedLayers, handleDeleteSelected, handleDuplicateSelected, handleEnterFreeTransform, handleFillSelectionWithForeground, handleMergeSmart, handleMergeVisible, handleMoveLayersBatch, handlePasteCopiedLayers, handleRedo, handleResetColors, handleSaveActivePsd, handleSaveSmartObject, handleStampVisible, handleSwapColors, handleUndo, handleUpdateLayer, mutateSheet, selectedClipTarget, selectedLayerIds, selectionPath, tool]);
 
+  // App-only Hinglish/Hindi/English Voice Command executor (never sends OS keys)
+  const executeVoiceCommand = useCallback(
+    (cmd: {
+      action: string;
+      transcript?: string;
+      count?: number;
+      side?: 'left' | 'right';
+      rounded?: boolean;
+      stroke?: boolean;
+      layoutId?: string;
+    }) => {
+      const action = String(cmd.action || '').trim();
+      if (!action) return;
+      const said = cmd.transcript ? `"${cmd.transcript}" → ` : '';
+      const list = photosRef.current;
+
+      switch (action) {
+        case 'new_sheet': {
+          const s = studioSettingsRef.current;
+          const w = s.defaultSheetWidth && s.defaultSheetWidth > 0 ? s.defaultSheetWidth : 36;
+          const h = s.defaultSheetHeight && s.defaultSheetHeight > 0 ? s.defaultSheetHeight : 12;
+          const dpi = s.defaultSheetDpi && s.defaultSheetDpi >= 72 ? Math.round(s.defaultSheetDpi) : 250;
+          const workHeight = 600;
+          const workWidth = Math.max(600, Math.round(workHeight * (w / h)));
+          const seq = untitledSeqRef.current++;
+          const nextSpec: SheetSpec = {
+            id: `${w}x${h}-${dpi}`,
+            label: `${w}×${h} in @ ${dpi} DPI`,
+            widthInches: w,
+            heightInches: h,
+            dpi,
+            workWidth,
+            workHeight,
+          };
+          const useRandomBg =
+            typeof s.randomBg === 'boolean'
+              ? s.randomBg
+              : (() => {
+                  try {
+                    const r = localStorage.getItem('rapidalbum_random_bg');
+                    return r === null ? true : r === '1';
+                  } catch {
+                    return true;
+                  }
+                })();
+          handleCreateNewEmptyPsd(`Untitled-${seq}`, nextSpec, '#ffffff', useRandomBg);
+          setShowHome(false);
+          pushToast(`Voice: ${said}Created Untitled-${seq}`, 'info');
+          break;
+        }
+        case 'change_bg': {
+          const localBgs = assets.filter((a) => a.category === 'backgrounds' && a.isLocal);
+          const pool =
+            localBgs.length > 0
+              ? localBgs
+              : assets.filter((a) => a.category === 'backgrounds');
+          if (pool.length === 0) {
+            handleGenerateBackground('gradient');
+            pushToast(`Voice: ${said}Generated gradient background`, 'info');
+            break;
+          }
+          const picked = pool[Math.floor(Math.random() * pool.length)];
+          void handleApplyAsset(picked);
+          pushToast(`Voice: ${said}Applied BG "${picked.name}"`, 'info');
+          break;
+        }
+        case 'open_images': {
+          setBottomCollapsed(false);
+          voiceDockActiveRef.current = 'images';
+          setDockTabSignal((prev) => ({ tab: 'images', nonce: (prev?.nonce || 0) + 1 }));
+          if (list.length > 0) {
+            setVoiceFocusedPhotoIdx(0);
+            setVoiceShiftAnchorIdx(0);
+            setSelectedPhotoIds(new Set([list[0].id]));
+            pushToast(`Voice: ${said}Images focused (1/${list.length})`, 'info');
+          } else {
+            pushToast(`Voice: ${said}Opened Images tab (no photos loaded)`, 'warning');
+          }
+          break;
+        }
+        case 'img_shift_hold': {
+          const idx = Math.max(0, Math.min(list.length - 1, voiceFocusedPhotoIdxRef.current >= 0 ? voiceFocusedPhotoIdxRef.current : 0));
+          setVoiceStickyMod('shift');
+          setVoiceFocusedPhotoIdx(idx);
+          setVoiceShiftAnchorIdx(idx);
+          pushToast(`Voice: ${said}Shift Hold anchor at #${idx + 1}`, 'info');
+          break;
+        }
+        case 'img_select_range': {
+          if (list.length === 0) {
+            pushToast('No photos loaded to select.', 'warning');
+            break;
+          }
+          const anchor =
+            voiceShiftAnchorIdxRef.current !== null
+              ? Math.max(0, Math.min(list.length - 1, voiceShiftAnchorIdxRef.current))
+              : Math.max(0, Math.min(list.length - 1, voiceFocusedPhotoIdxRef.current >= 0 ? voiceFocusedPhotoIdxRef.current : 0));
+          const count = Math.max(1, cmd.count || 1);
+          const endIdx = Math.min(list.length - 1, anchor + count - 1);
+          const ids = list.slice(anchor, endIdx + 1).map((p) => p.id);
+          setSelectedPhotoIds(new Set(ids));
+          setVoiceFocusedPhotoIdx(endIdx);
+          setVoiceShiftAnchorIdx(anchor);
+          pushToast(`Voice: ${said}Selected ${ids.length} image(s) (#${anchor + 1}–#${endIdx + 1})`, 'success');
+          break;
+        }
+        case 'img_ctrl_hold': {
+          setVoiceStickyMod('ctrl');
+          if (voiceFocusedPhotoIdxRef.current < 0 && list.length > 0) {
+            setVoiceFocusedPhotoIdx(0);
+          }
+          pushToast(`Voice: ${said}Ctrl Multi-Select mode active`, 'info');
+          break;
+        }
+        case 'img_next': {
+          if (list.length === 0) break;
+          const cur = voiceFocusedPhotoIdxRef.current;
+          const nextIdx = Math.min(list.length - 1, cur < 0 ? 0 : cur + 1);
+          setVoiceFocusedPhotoIdx(nextIdx);
+          setBottomCollapsed(false);
+          pushToast(`Voice: Focused image #${nextIdx + 1} (${list[nextIdx].name})`, 'info');
+          break;
+        }
+        case 'img_prev': {
+          if (list.length === 0) break;
+          const cur = voiceFocusedPhotoIdxRef.current;
+          const prevIdx = Math.max(0, cur <= 0 ? 0 : cur - 1);
+          setVoiceFocusedPhotoIdx(prevIdx);
+          setBottomCollapsed(false);
+          pushToast(`Voice: Focused image #${prevIdx + 1} (${list[prevIdx].name})`, 'info');
+          break;
+        }
+        case 'img_select_current': {
+          if (list.length === 0) break;
+          const idx = Math.max(0, Math.min(list.length - 1, voiceFocusedPhotoIdxRef.current >= 0 ? voiceFocusedPhotoIdxRef.current : 0));
+          const photo = list[idx];
+          setSelectedPhotoIds((prev) => {
+            const next = voiceStickyModRef.current === 'ctrl' ? new Set(prev) : new Set<string>();
+            next.add(photo.id);
+            return next;
+          });
+          setVoiceFocusedPhotoIdx(idx);
+          pushToast(`Voice: ${said}Selected #${idx + 1} (${photo.name})`, 'success');
+          break;
+        }
+        case 'img_deselect_current': {
+          if (list.length > 0 && voiceFocusedPhotoIdxRef.current >= 0 && voiceFocusedPhotoIdxRef.current < list.length) {
+            const photo = list[voiceFocusedPhotoIdxRef.current];
+            setSelectedPhotoIds((prev) => {
+              const next = new Set(prev);
+              next.delete(photo.id);
+              return next;
+            });
+            pushToast(`Voice: ${said}Deselected #${voiceFocusedPhotoIdxRef.current + 1}`, 'info');
+          }
+          break;
+        }
+        case 'img_release_keys': {
+          setVoiceStickyMod(null);
+          setVoiceShiftAnchorIdx(null);
+          setSelectedPhotoIds(new Set());
+          pushToast(`Voice: ${said}Released sticky keys & cleared selection`, 'info');
+          break;
+        }
+        case 'layout_builder': {
+          const count = Math.max(1, Math.min(9, cmd.count || 4));
+          const side: BuilderSide = cmd.side === 'left' ? 'left' : 'right';
+          handleBuilderCreateLayout(count, side, {
+            rounded: Boolean(cmd.rounded),
+            stroke: cmd.stroke !== false,
+          });
+          break;
+        }
+        case 'insert_layout': {
+          if (cmd.layoutId) {
+            const match = layouts.find((l) => l.id === cmd.layoutId);
+            if (match) {
+              void handleInsertLayout(match);
+              pushToast(`Controller: Inserted layout "${match.name}"`, 'success');
+            } else {
+              pushToast('Selected layout is no longer loaded.', 'warning');
+            }
+          }
+          break;
+        }
+        case 'clip_images': {
+          const selPhotoList = Array.from(selectedPhotoIds);
+          if (selPhotoList.length === 0) {
+            pushToast('Select image(s) first before clipping.', 'warning');
+            break;
+          }
+          const curLayers = latestSheetRef.current.layers;
+          const nonBgSelected = curLayers.filter(
+            (l) => selectedLayerIds.includes(l.id) && l.type !== 'background'
+          );
+          if (nonBgSelected.length > 0 && nonBgSelected.length === selPhotoList.length) {
+            // Sort target boxes strictly Left-to-Right, Top-to-Bottom for serial clipping
+            const sortedTargets = [...nonBgSelected].sort((a, b) => {
+              const rowDiff = Math.abs(a.y - b.y);
+              if (rowDiff > Math.min(a.height, b.height) * 0.35) return a.y - b.y;
+              return a.x - b.x;
+            });
+            const sortedIds = sortedTargets.map((l) => l.id);
+            setSelectedLayerIds(sortedIds);
+            handleBatchClipSelectedPhotos(selPhotoList, sortedIds);
+          } else {
+            const availBoxes = curLayers
+              .filter((l) => /RAPID_CLIP_BOX/i.test(l.name) && !l.clippedPhoto && l.type !== 'background')
+              .sort((a, b) => {
+                const rowDiff = Math.abs(a.y - b.y);
+                if (rowDiff > Math.min(a.height, b.height) * 0.35) return a.y - b.y;
+                return a.x - b.x;
+              });
+            if (availBoxes.length === selPhotoList.length && availBoxes.length > 0) {
+              const sortedIds = availBoxes.map((l) => l.id);
+              setSelectedLayerIds(sortedIds);
+              handleBatchClipSelectedPhotos(selPhotoList, sortedIds);
+            } else {
+              handleBuilderQuickClip(cmd.side || 'right', { rounded: false, stroke: true });
+            }
+          }
+          break;
+        }
+        case 'magic_box_v': {
+          handleRenameSelectedClipBox('RAPID_CLIP_BOX_V');
+          break;
+        }
+        case 'magic_box': {
+          handleRenameSelectedClipBox('RAPID_CLIP_BOX');
+          break;
+        }
+        case 'move_tool': {
+          setTool('move');
+          pushToast(`Voice: ${said}Move Tool active`, 'info');
+          break;
+        }
+        case 'free_transform': {
+          handleEnterFreeTransform();
+          pushToast(`Voice: ${said}Free Transform active`, 'info');
+          break;
+        }
+        case 'apply_enter': {
+          if (tool === 'transform') {
+            void handleCommitTransform();
+            setTool('move');
+            pushToast(`Voice: ${said}Applied transform`, 'success');
+          } else {
+            pushToast(`Voice: ${said}Done`, 'info');
+          }
+          break;
+        }
+        case 'cancel_esc': {
+          if (tool === 'transform' && transformCancelSnapshotRef.current) {
+            const snap = transformCancelSnapshotRef.current;
+            transformCancelSnapshotRef.current = null;
+            mutateSheet(() => snap, false);
+          }
+          setTool('move');
+          setCropEditLayerId(null);
+          setSelectionPath(null);
+          setActiveSelectionMask(null);
+          setSettingsOpen(false);
+          pushToast(`Voice: ${said}Cancelled`, 'info');
+          break;
+        }
+        case 'undo': {
+          handleUndo();
+          pushToast(`Voice: ${said}Undo`, 'info');
+          break;
+        }
+        case 'save_sheet': {
+          void handleSaveActivePsd(false);
+          break;
+        }
+        case 'delete_layer': {
+          handleDeleteSelected();
+          break;
+        }
+        case 'next_sheet': {
+          const all = docsRef.current;
+          if (all.length > 1) {
+            const idx = all.findIndex((d) => d.id === activeDocIdRef.current);
+            const next = all[(idx + 1) % all.length];
+            setActiveDocId(next.id);
+            pushToast(`Voice: Switched to ${next.title}`, 'info');
+          }
+          break;
+        }
+        case 'prev_sheet': {
+          const all = docsRef.current;
+          if (all.length > 1) {
+            const idx = all.findIndex((d) => d.id === activeDocIdRef.current);
+            const prev = all[(idx - 1 + all.length) % all.length];
+            setActiveDocId(prev.id);
+            pushToast(`Voice: Switched to ${prev.title}`, 'info');
+          }
+          break;
+        }
+        case 'share': {
+          void handleSharePreview();
+          break;
+        }
+        case 'auto_album': {
+          setAutoAlbumOpen(true);
+          break;
+        }
+        default:
+          pushToast(`Unknown voice action: ${action}`, 'warning');
+      }
+    },
+    [
+      assets,
+      handleApplyAsset,
+      handleBatchClipSelectedPhotos,
+      handleBuilderCreateLayout,
+      handleBuilderQuickClip,
+      handleCommitTransform,
+      handleCreateNewEmptyPsd,
+      handleDeleteSelected,
+      handleEnterFreeTransform,
+      handleGenerateBackground,
+      handleInsertLayout,
+      handleRenameSelectedClipBox,
+      handleSaveActivePsd,
+      handleSharePreview,
+      handleUndo,
+      layouts,
+      mutateSheet,
+      pushToast,
+      selectedLayerIds,
+      selectedPhotoIds,
+      tool,
+    ]
+  );
+
+  const executeVoiceCommandRef = useRef(executeVoiceCommand);
+  executeVoiceCommandRef.current = executeVoiceCommand;
+
+  // Connect Studio WebSocket (?role=studio) to receive phone voice commands (with auto-reconnect)
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let closedByCleanup = false;
+
+    const connect = () => {
+      if (closedByCleanup) return;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const url = `${proto}//${window.location.host}/ws/controller?role=studio`;
+        ws = new WebSocket(url);
+        ws.onopen = () => {
+          syncControllerConfig(studioSettingsRef.current);
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            if (msg.t === 'voice' && msg.action) {
+              executeVoiceCommandRef.current({
+                action: String(msg.action),
+                transcript: msg.transcript ? String(msg.transcript) : undefined,
+                count: typeof msg.count === 'number' ? msg.count : undefined,
+                side: msg.side === 'left' || msg.side === 'right' ? msg.side : undefined,
+                rounded: typeof msg.rounded === 'boolean' ? msg.rounded : undefined,
+                stroke: typeof msg.stroke === 'boolean' ? msg.stroke : undefined,
+                layoutId: typeof msg.layoutId === 'string' ? msg.layoutId : undefined,
+              });
+            } else if (msg.t === 'studio_layout' && Array.isArray(msg.items)) {
+              const normalized = normalizeControllerStudioLayout(msg.items);
+              setStudioSettings((prev) => {
+                const next: StudioSettings = { ...prev, controllerStudioLayout: normalized };
+                persistStudioSettings(next);
+                return next;
+              });
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+        ws.onclose = () => {
+          if (!closedByCleanup) {
+            reconnectTimer = window.setTimeout(connect, 2500);
+          }
+        };
+        ws.onerror = () => {
+          try {
+            ws?.close();
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        if (!closedByCleanup) {
+          reconnectTimer = window.setTimeout(connect, 3500);
+        }
+      }
+    };
+
+    connect();
+    return () => {
+      closedByCleanup = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      try {
+        ws?.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, [persistStudioSettings, syncControllerConfig]);
+
+  // Sync loaded Layouts list to Mobile Controller's "Loaded Layouts" section
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        const summary = layouts.slice(0, 40).map((l) => ({
+          id: l.id,
+          name: l.name,
+          count: l.totalSlots,
+        }));
+        void fetch('/api/controller/layouts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ layouts: summary }),
+        }).catch(() => {});
+      } catch {
+        // ignore network errors
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [layouts]);
+
+  // Optional PC/Laptop Mic SpeechRecognition (ONLY enabled when user explicitly turns it ON in Settings)
+  useEffect(() => {
+    const voiceCfg = studioSettings.voice;
+    if (!voiceCfg?.enablePcMic) return;
+    const SpeechRecCtor =
+      (window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition;
+    if (!SpeechRecCtor) {
+      pushToast('PC Mic speech recognition is not supported in this browser.', 'warning');
+      return;
+    }
+
+    let stopped = false;
+    const rec = new SpeechRecCtor() as {
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>>; resultIndex: number }) => void) | null;
+      onend: (() => void) | null;
+      onerror: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    };
+    rec.lang = voiceCfg.language || 'en-IN';
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.onresult = (ev) => {
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const transcript = res?.[0]?.transcript?.trim();
+        if (!transcript) continue;
+        const matched = matchVoiceCommand(
+          transcript,
+          voiceCfg.commands?.length ? voiceCfg.commands : DEFAULT_VOICE_SETTINGS.commands
+        );
+        if (matched) {
+          executeVoiceCommandRef.current({
+            action: matched.action,
+            transcript: matched.transcript,
+            count: matched.count,
+            side: matched.side,
+          });
+        }
+      }
+    };
+    rec.onend = () => {
+      if (!stopped) {
+        try {
+          rec.start();
+        } catch {
+          // ignore restart collision
+        }
+      }
+    };
+    rec.onerror = () => {
+      // let onend handle soft restart
+    };
+    try {
+      rec.start();
+    } catch {
+      // ignore
+    }
+
+    return () => {
+      stopped = true;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, [studioSettings.voice?.enablePcMic, studioSettings.voice?.language, studioSettings.voice?.commands, pushToast]);
+
+  // Lightweight debounced 480px JPEG preview push to Mobile Controller (never called on mouse/scroll/key events)
+  useEffect(() => {
+    if (!sheet || sheet.layers.length === 0) return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const dataUrl = await renderSheetToDataUrl(sheet, 480);
+          const img = new Image();
+          img.src = dataUrl;
+          await new Promise<void>((resolve) => {
+            img.onload = () => resolve();
+            img.onerror = () => resolve();
+          });
+          if (!img.naturalWidth || !img.naturalHeight) return;
+          const scale = Math.min(1, 480 / Math.max(img.naturalWidth, img.naturalHeight));
+          const c = document.createElement('canvas');
+          c.width = Math.max(2, Math.round(img.naturalWidth * scale));
+          c.height = Math.max(2, Math.round(img.naturalHeight * scale));
+          const ctx = c.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0, c.width, c.height);
+          const jpeg = c.toDataURL('image/jpeg', 0.55);
+          if (jpeg.length < 380000) {
+            void fetch('/api/controller/preview', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jpeg }),
+            }).catch(() => {});
+          }
+        } catch {
+          // ignore preview errors
+        }
+      })();
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [sheet]);
+
   // Detachable Full Images Window ("Split THIS") with live bidirectional sync
   const handleSplitImagesWindow = useCallback(async () => {
     if (window.rapidElectron?.openSplitImagesWindow) {
@@ -8807,11 +9759,7 @@ export default function App() {
                       [folderModal.assetCategory!]: dirPath,
                     },
                   };
-                  try {
-                    localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
-                  } catch {
-                    // ignore
-                  }
+                  persistStudioSettings(next);
                   return next;
                 });
               }
@@ -8961,6 +9909,8 @@ export default function App() {
         onOpenAutoAlbum={() => setAutoAlbumOpen(true)}
         onSharePreview={() => void handleSharePreview()}
         isSharingPreview={isSharingPreview}
+        onOpenMobileController={() => setMobileControllerOpen(true)}
+        onGoHome={() => setShowHome(true)}
         onRequestExitApp={handleRequestExitApp}
         shapeOptions={shapeOptions}
         onChangeShapeOptions={(patch) => setShapeOptions((prev) => ({ ...prev, ...patch }))}
@@ -9085,6 +10035,7 @@ export default function App() {
                 assetsById={assetsById}
                 activeGroupIds={activeGroupIds}
                 activeGroupKey={activeGroupKey}
+                transformSyncNonce={transformSyncNonce}
                 onTransformGroup={handleTransformGroup}
                 pfixInteractiveTool={pfixInteractiveTool}
                 pfixBrushSize={pfixBrushSize}
@@ -9336,6 +10287,13 @@ export default function App() {
             onPFixBatchProcess={() => void handlePFixBatchProcess()}
             onPFixLoadCubeLut={(file) => void handlePFixLoadCubeLut(file)}
             onApplySkinFix={(settings) => void handleApplySkinFix(settings)}
+            externalTabSignal={dockTabSignal}
+            focusedPhotoId={
+              voiceFocusedPhotoIdx >= 0 && voiceFocusedPhotoIdx < photos.length
+                ? photos[voiceFocusedPhotoIdx]?.id || null
+                : null
+            }
+            voiceStickyMod={voiceStickyMod}
           />
                 </div>
               )}
@@ -9626,7 +10584,7 @@ export default function App() {
         x={contextMenu.x}
         y={contextMenu.y}
         layer={contextLayer}
-        selectedCount={selectedLayerIds.length}
+        selectedCount={activeGroupIds.length > 0 ? activeGroupIds.length : selectedLayerIds.length}
         canSwapTwo={Boolean(swappablePair)}
         hasCopiedStyle={Boolean(copiedStyle)}
         mergeLabel={dynamicMergeLabel}
@@ -9650,7 +10608,9 @@ export default function App() {
         }
         onSetLabelColor={(color) => {
           const targets =
-            selectedLayerIds.length > 0 && contextMenu.layerId && selectedLayerIds.includes(contextMenu.layerId)
+            activeGroupIds.length > 0 && contextMenu.layerId && activeGroupIds.includes(contextMenu.layerId)
+              ? activeGroupIds
+              : selectedLayerIds.length > 0 && contextMenu.layerId && selectedLayerIds.includes(contextMenu.layerId)
               ? selectedLayerIds
               : contextMenu.layerId
               ? [contextMenu.layerId]
@@ -9964,6 +10924,12 @@ export default function App() {
         onClose={() => setWorkRecordsOpen(false)}
       />
 
+      {/* Mobile Controller QR Modal (60fps Full PC Native Mouse & Keys) */}
+      <MobileControllerModal
+        open={mobileControllerOpen}
+        onClose={() => setMobileControllerOpen(false)}
+      />
+
       {/* Ctrl+Alt+I Sheet Size & DPI / Ctrl+N New Sheet Dialog */}
       <SheetSizeModal
         open={sheetSizeOpen}
@@ -9972,6 +10938,9 @@ export default function App() {
         onClose={() => setSheetSizeOpen(false)}
         onApply={handleChangeSpec}
         onCreateNew={handleCreateNewEmptyPsd}
+        defaultNewWidth={studioSettings.defaultSheetWidth}
+        defaultNewHeight={studioSettings.defaultSheetHeight}
+        defaultNewDpi={studioSettings.defaultSheetDpi}
       />
 
       {/* Export Layered .PSD Modal (remembers folder path, enforces single .psd extension) */}
@@ -10106,11 +11075,7 @@ export default function App() {
                       backgrounds: dirPath,
                     },
                   };
-                  try {
-                    localStorage.setItem('rapidalbum_studio_settings', JSON.stringify(next));
-                  } catch {
-                    // ignore
-                  }
+                  persistStudioSettings(next);
                   return next;
                 });
               }

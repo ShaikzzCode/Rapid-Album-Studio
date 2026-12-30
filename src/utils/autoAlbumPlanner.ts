@@ -98,6 +98,12 @@ export function getAvailableSideLayouts(
   return [...builderOptions, ...loadedOptions];
 }
 
+function sortPhotosSerially(photos: PhotoItem[]): PhotoItem[] {
+  return [...photos].sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+}
+
 function makeBuilderOption(count: AllowedBuilderCount): AutoSideLayoutOption {
   return {
     kind: 'builder',
@@ -105,8 +111,8 @@ function makeBuilderOption(count: AllowedBuilderCount): AutoSideLayoutOption {
     label: count === 1 ? 'Builder 1 (Big Single Box)' : `Builder ${count} Boxes`,
     slotCount: count,
     builderCount: count,
-    rounded: Math.random() < 0.55,
-    stroke: Math.random() < 0.65,
+    rounded: false,
+    stroke: true,
   };
 }
 
@@ -118,13 +124,35 @@ function pickNearestAllowedBuilderCount(targetCount: number): AllowedBuilderCoun
   return targetCount as AllowedBuilderCount;
 }
 
-function shuffleArray<T>(arr: T[]): T[] {
-  const copy = [...arr];
-  for (let i = copy.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [copy[i], copy[j]] = [copy[j], copy[i]];
+function sortBoxesLeftToRightTopToBottom(boxes: AlbumLayer[]): AlbumLayer[] {
+  return [...boxes].sort((a, b) => {
+    const rowTol = Math.max(24, Math.min(a.height, b.height) * 0.35);
+    if (Math.abs(a.y - b.y) > rowTol) return a.y - b.y;
+    return a.x - b.x;
+  });
+}
+
+function scoreLayoutSerialOrientationMatch(
+  tpl: PsdTemplateItem,
+  sidePhotos: PhotoItem[]
+): number {
+  const orderedSlots = [...tpl.slots].sort((a, b) => {
+    const rowTol = Math.max(24, Math.min(a.height, b.height) * 0.35);
+    if (Math.abs(a.y - b.y) > rowTol) return a.y - b.y;
+    return a.x - b.x;
+  });
+  let score = 0;
+  const n = Math.min(orderedSlots.length, sidePhotos.length);
+  for (let i = 0; i < n; i++) {
+    const slotIsPortrait = orderedSlots[i].orientation === 'portrait';
+    const photoTag = classifyAutoPhoto(sidePhotos[i]);
+    if (photoTag === 'big') {
+      if (orderedSlots.length === 1) score += 2;
+    } else if ((photoTag === 'portrait') === slotIsPortrait) {
+      score += 2;
+    }
   }
-  return copy;
+  return score;
 }
 
 function pickBestSideLayout(
@@ -139,25 +167,25 @@ function pickBestSideLayout(
       label: 'Builder 1 (Big Single Box)',
       slotCount: 1,
       builderCount: 1,
-      rounded: Math.random() < 0.4,
-      stroke: Math.random() < 0.6,
+      rounded: false,
+      stroke: true,
     };
   }
 
   const count = Math.max(1, sidePhotos.length);
-  const pCount = sidePhotos.filter((p) => classifyAutoPhoto(p) === 'portrait').length;
-  const lCount = sidePhotos.length - pCount;
 
-  // Check if any user-loaded layouts match count and orientation closely
-  const matchingLoaded = loadedLayouts.filter((tpl) => {
-    if (tpl.totalSlots !== count) return false;
-    const pDiff = Math.abs(tpl.portraitCount - pCount);
-    const lDiff = Math.abs(tpl.landscapeCount - lCount);
-    return pDiff <= 1 && lDiff <= 1;
-  });
+  // STRICT SERIAL ORIENTATION FIRST: pick user-loaded layout whose Left-to-Right/Top-to-Bottom
+  // slot orientations best match the exact upcoming serial photos!
+  const candidates = loadedLayouts
+    .filter((tpl) => tpl.totalSlots === count)
+    .map((tpl) => ({
+      tpl,
+      score: scoreLayoutSerialOrientationMatch(tpl, sidePhotos),
+    }))
+    .sort((a, b) => b.score - a.score || a.tpl.name.localeCompare(b.tpl.name, undefined, { numeric: true }));
 
-  if (matchingLoaded.length > 0 && Math.random() < 0.55) {
-    const chosen = matchingLoaded[Math.floor(Math.random() * matchingLoaded.length)];
+  if (candidates.length > 0 && candidates[0].score > 0) {
+    const chosen = candidates[0].tpl;
     return {
       kind: 'loaded',
       id: `loaded-${chosen.id}`,
@@ -174,53 +202,18 @@ function pickBestSideLayout(
 }
 
 /**
- * Generates dynamic, varied photo counts per side (never uniform boring counts!)
- * while strictly keeping total assigned === normalPhotos.length when possible.
+ * Balanced, deterministic capacities across sides (strictly NO shuffling).
  */
-function buildDynamicSideCapacities(totalPhotos: number, openSideCount: number): number[] {
-  if (openSideCount <= 0) return [];
-  if (totalPhotos <= 0) return new Array(openSideCount).fill(0);
-
-  const caps = new Array(openSideCount).fill(0);
-  // Dynamic natural distribution across open sides (favoring 1, 4, 5, 6, 7, 8, 9 — never 2 or 3!)
-  const avg = totalPhotos / openSideCount;
-  const pool =
-    avg >= 5.5
-      ? [4, 5, 6, 7, 8, 9]
-      : avg >= 3.2
-      ? [1, 4, 4, 5, 6, 7]
-      : [1, 1, 4, 4, 5];
-
-  let remaining = totalPhotos;
-  for (let i = 0; i < openSideCount; i++) {
-    if (remaining <= 0) {
-      caps[i] = 0;
-      continue;
-    }
-    const sidesLeft = openSideCount - i;
-    if (sidesLeft === 1) {
-      caps[i] = remaining;
-      remaining = 0;
-      break;
-    }
-    // Keep average balanced while introducing real-designer variety
-    const targetForNow = remaining / sidesLeft;
-    const candidates = pool.filter((v) => v <= Math.max(1, remaining - (sidesLeft - 1) * 1));
-    let pick: number;
-    if (candidates.length === 0) {
-      pick = Math.min(remaining, 1);
-    } else {
-      // Softly bias around targetForNow while permitting natural +/- 2 variety
-      const near = candidates.filter((v) => Math.abs(v - targetForNow) <= 3);
-      const src = near.length > 0 ? near : candidates;
-      pick = src[Math.floor(Math.random() * src.length)];
-    }
-    caps[i] = pick;
-    remaining -= pick;
+function buildSerialSideCapacities(totalPhotos: number, sideCount: number): number[] {
+  if (sideCount <= 0) return [];
+  if (totalPhotos <= 0) return new Array(sideCount).fill(0);
+  const base = Math.floor(totalPhotos / sideCount);
+  const remainder = totalPhotos % sideCount;
+  const caps = new Array(sideCount).fill(base);
+  for (let i = 0; i < remainder; i++) {
+    caps[i] += 1;
   }
-
-  // Shuffle order so larger/smaller spreads mix dynamically across the album
-  return shuffleArray(caps);
+  return caps;
 }
 
 export function buildSmartAlbumPlan(params: {
@@ -232,16 +225,16 @@ export function buildSmartAlbumPlan(params: {
   const safeSheetCount = Math.max(1, Math.min(200, Math.round(params.sheetCount) || 1));
   const { loadedLayouts, backgroundAssets } = params;
 
-  const bigPhotos = shuffleArray(params.photos.filter((p) => classifyAutoPhoto(p) === 'big'));
-  const normalPhotos = shuffleArray(params.photos.filter((p) => classifyAutoPhoto(p) !== 'big'));
+  // STRICT NATURAL FILENAME SERIAL ORDER (IMG_001, IMG_002, IMG_003...)
+  const serialPhotos = sortPhotosSerially(params.photos);
 
-  // Build empty sheet shells
+  // Build empty sheet shells in exact order (Sheet 01, Sheet 02, ...)
   const sheets: AutoSheetPlan[] = [];
   for (let i = 0; i < safeSheetCount; i++) {
-    const bgPool = backgroundAssets.length > 0 ? backgroundAssets : [];
-    const bgPick = bgPool.length > 0 ? bgPool[Math.floor(Math.random() * bgPool.length)] : undefined;
+    const bgPick =
+      backgroundAssets.length > 0 ? backgroundAssets[i % backgroundAssets.length] : undefined;
     sheets.push({
-      id: `auto-sheet-plan-${i + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: `auto-sheet-plan-${i + 1}-${Date.now()}-${i}`,
       sheetNumber: i + 1,
       title: `Sheet ${String(i + 1).padStart(2, '0')}`,
       left: { layout: makeBuilderOption(4), photos: [] },
@@ -251,59 +244,77 @@ export function buildSmartAlbumPlan(params: {
     });
   }
 
-  // Reserve one whole side (Left or Right, alternating/random) for each Big/Half photo
-  const reservedSides = new Set<string>();
-  const sheetOrderForBig = shuffleArray(Array.from({ length: safeSheetCount }, (_, i) => i));
-  let bigCursor = 0;
-
-  // Pass 1: maximum 1 Big photo per sheet first so highlights are spread gracefully across the album
-  for (let pass = 0; pass < 2 && bigCursor < bigPhotos.length; pass++) {
-    for (const sIdx of sheetOrderForBig) {
-      if (bigCursor >= bigPhotos.length) break;
-      const side: 'left' | 'right' =
-        pass === 0
-          ? Math.random() < 0.5
-            ? 'left'
-            : 'right'
-          : !reservedSides.has(`${sIdx}:left`)
-          ? 'left'
-          : 'right';
-      const key = `${sIdx}:${side}`;
-      if (reservedSides.has(key)) continue;
-      reservedSides.add(key);
-      const photo = bigPhotos[bigCursor++];
-      sheets[sIdx][side] = {
-        layout: pickBestSideLayout([photo], loadedLayouts, true),
-        photos: [photo],
-      };
-    }
-  }
-
-  // Gather all open (non-Big) sides
-  const openSides: Array<{ sheetIndex: number; side: 'left' | 'right' }> = [];
+  // Gather all sides strictly Left -> Right across Sheet 1..N
+  const allSides: Array<{ sheetIndex: number; side: 'left' | 'right' }> = [];
   for (let i = 0; i < safeSheetCount; i++) {
-    if (!reservedSides.has(`${i}:left`)) openSides.push({ sheetIndex: i, side: 'left' });
-    if (!reservedSides.has(`${i}:right`)) openSides.push({ sheetIndex: i, side: 'right' });
+    allSides.push({ sheetIndex: i, side: 'left' });
+    allSides.push({ sheetIndex: i, side: 'right' });
   }
 
-  // Distribute normal photos across open sides dynamically
-  const capacities = buildDynamicSideCapacities(normalPhotos.length, openSides.length);
-  let photoCursor = 0;
-  for (let i = 0; i < openSides.length; i++) {
-    const { sheetIndex, side } = openSides[i];
-    const cap = capacities[i] || 0;
-    const slice = normalPhotos.slice(photoCursor, photoCursor + cap);
-    photoCursor += slice.length;
+  // Assign photos strictly in serial sequence:
+  // If a photo is tagged 'big'/'half', give it a dedicated single-box side IN EXACT SERIAL ORDER
+  // without jumping or shuffling any surrounding photos!
+  const remainingBigIndices = new Set<number>();
+  serialPhotos.forEach((p, idx) => {
+    if (classifyAutoPhoto(p) === 'big') remainingBigIndices.add(idx);
+  });
+
+  const targetCapacities = buildSerialSideCapacities(
+    Math.max(0, serialPhotos.length - remainingBigIndices.size),
+    Math.max(1, allSides.length - remainingBigIndices.size)
+  );
+  let capCursor = 0;
+  let cursor = 0;
+
+  for (let s = 0; s < allSides.length; s++) {
+    const { sheetIndex, side } = allSides[s];
+    if (cursor >= serialPhotos.length) {
+      sheets[sheetIndex][side] = {
+        layout: makeBuilderOption(4),
+        photos: [],
+      };
+      continue;
+    }
+
+    const currentPhoto = serialPhotos[cursor];
+    if (classifyAutoPhoto(currentPhoto) === 'big') {
+      cursor += 1;
+      sheets[sheetIndex][side] = {
+        layout: pickBestSideLayout([currentPhoto], loadedLayouts, true),
+        photos: [currentPhoto],
+      };
+      continue;
+    }
+
+    const sidesLeft = allSides.length - s;
+    const isLastSide = sidesLeft === 1;
+    let takeCount = isLastSide
+      ? serialPhotos.length - cursor
+      : Math.max(1, targetCapacities[capCursor++] || 4);
+
+    // Collect strictly consecutive serial photos until takeCount or next 'big' photo
+    const slice: PhotoItem[] = [];
+    while (cursor < serialPhotos.length && slice.length < takeCount) {
+      const candidate = serialPhotos[cursor];
+      if (!isLastSide && slice.length > 0 && classifyAutoPhoto(candidate) === 'big') {
+        break;
+      }
+      slice.push(candidate);
+      cursor += 1;
+    }
+
     sheets[sheetIndex][side] = {
       layout: pickBestSideLayout(slice, loadedLayouts, false),
       photos: slice,
     };
   }
 
-  // If any normal photos remain (e.g. every side was reserved for big photos), append cleanly to last sheet
-  if (photoCursor < normalPhotos.length) {
-    const leftovers = normalPhotos.slice(photoCursor);
-    sheets[sheets.length - 1].right.photos.push(...leftovers);
+  // Append any overflow strictly in serial order to the final sheet's right side
+  if (cursor < serialPhotos.length) {
+    const leftovers = serialPhotos.slice(cursor);
+    const lastRight = sheets[sheets.length - 1].right;
+    lastRight.photos.push(...leftovers);
+    lastRight.layout = pickBestSideLayout(lastRight.photos, loadedLayouts, false);
   }
 
   return sheets;
@@ -364,18 +375,33 @@ function buildClippedPhotoLayerAboveBox(
 }
 
 function matchPhotosToBoxes(boxes: AlbumLayer[], photos: PhotoItem[]): Array<[AlbumLayer, PhotoItem]> {
-  const remainingPhotos = [...photos];
+  // STRICT SERIAL ORDER: sort boxes Left-to-Right, Top-to-Bottom and photos by natural filename
+  const orderedBoxes = sortBoxesLeftToRightTopToBottom(boxes);
+  const remainingPhotos = sortPhotosSerially(photos);
   const pairs: Array<[AlbumLayer, PhotoItem]> = [];
 
-  for (const box of boxes) {
+  for (const box of orderedBoxes) {
     if (remainingPhotos.length === 0) break;
     const boxIsPortrait = box.height > box.width * 1.04;
-    const matchIdx = remainingPhotos.findIndex((p) => {
-      const tag = classifyAutoPhoto(p);
-      if (tag === 'big') return boxes.length === 1;
-      return (tag === 'portrait') === boxIsPortrait;
-    });
-    const chosenIdx = matchIdx !== -1 ? matchIdx : 0;
+    const firstTag = classifyAutoPhoto(remainingPhotos[0]);
+    const firstMatches =
+      firstTag === 'big'
+        ? orderedBoxes.length === 1
+        : (firstTag === 'portrait') === boxIsPortrait;
+
+    let chosenIdx = 0;
+    if (!firstMatches) {
+      // Unavoidable orientation mismatch: take the NEXT immediate matching serial photo
+      // while leaving skipped photo(s) at the very front of the queue for the next box!
+      const nextMatchIdx = remainingPhotos.findIndex((p, idx) => {
+        if (idx === 0) return false;
+        const tag = classifyAutoPhoto(p);
+        if (tag === 'big') return orderedBoxes.length === 1;
+        return (tag === 'portrait') === boxIsPortrait;
+      });
+      chosenIdx = nextMatchIdx !== -1 ? nextMatchIdx : 0;
+    }
+
     const [photo] = remainingPhotos.splice(chosenIdx, 1);
     pairs.push([box, photo]);
   }

@@ -15,6 +15,9 @@ interface SheetSizeModalProps {
     bgColor: string,
     randomBg?: boolean
   ) => void;
+  defaultNewWidth?: number;
+  defaultNewHeight?: number;
+  defaultNewDpi?: number;
 }
 
 export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
@@ -24,6 +27,9 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
   onClose,
   onApply,
   onCreateNew,
+  defaultNewWidth,
+  defaultNewHeight,
+  defaultNewDpi,
 }) => {
   const [title, setTitle] = useState('Untitled-1');
   const [widthIn, setWidthIn] = useState(spec.widthInches);
@@ -43,17 +49,23 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
     if (open) {
       if (mode === 'new') {
         setTitle('Untitled-1');
-        setWidthIn(36);
-        setHeightIn(12);
-        setDpi(250);
+        setWidthIn(defaultNewWidth && defaultNewWidth > 0 ? defaultNewWidth : 36);
+        setHeightIn(defaultNewHeight && defaultNewHeight > 0 ? defaultNewHeight : 12);
+        setDpi(defaultNewDpi && defaultNewDpi >= 72 ? defaultNewDpi : 250);
         setBgColor('#ffffff');
       } else {
         setWidthIn(spec.widthInches);
         setHeightIn(spec.heightInches);
         setDpi(spec.dpi);
       }
+      try {
+        const raw = localStorage.getItem('rapidalbum_random_bg');
+        if (raw !== null) setRandomBg(raw === '1');
+      } catch {
+        // ignore
+      }
     }
-  }, [open, spec, mode]);
+  }, [open, spec, mode, defaultNewWidth, defaultNewHeight, defaultNewDpi]);
 
   if (!open) return null;
 
@@ -228,6 +240,11 @@ export const SheetSizeModal: React.FC<SheetSizeModalProps> = ({
                     setRandomBg(checked);
                     try {
                       localStorage.setItem('rapidalbum_random_bg', checked ? '1' : '0');
+                    } catch {
+                      // ignore
+                    }
+                    try {
+                      void window.rapidElectron?.saveAppSettings?.({ randomBg: checked });
                     } catch {
                       // ignore
                     }

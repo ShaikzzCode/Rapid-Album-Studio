@@ -190,6 +190,7 @@ interface CanvasEditorProps {
   assetsById: Map<string, StudioAsset>;
   activeGroupIds?: string[];
   activeGroupKey?: string | null;
+  transformSyncNonce?: number;
   onTransformGroup?: (
     updates: Array<{
       id: string;
@@ -956,6 +957,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
   assetsById,
   activeGroupIds = [],
   activeGroupKey = null,
+  transformSyncNonce = 0,
   onTransformGroup,
   pfixInteractiveTool = 'none',
   pfixBrushSize = 32,
@@ -1224,6 +1226,14 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
     transformSessionRef.current = session;
     setTransformBoxUi(session ? { ...session.curBox } : null);
   }, [tool, selectedLayerIds, selectedClipTarget, sheet.layers]);
+
+  // Force Free Transform gizmo to re-measure after external context-menu flips/rotations on groups
+  useEffect(() => {
+    if (tool !== 'transform' || transformSyncNonce === 0) return;
+    const session = createTransformSession(sheet.layers, selectedLayerIds, selectedClipTarget);
+    transformSessionRef.current = session;
+    setTransformBoxUi(session ? { ...session.curBox } : null);
+  }, [transformSyncNonce]);
 
   // Arrow-key nudging strictly for the active Free Transform (Ctrl+T) target(s): 1px normal, 10px with Shift
   useEffect(() => {
@@ -3780,10 +3790,26 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
       onOpenBrushPopup(e.clientX, e.clientY);
       return;
     }
+    const hasActiveGroup = activeGroupIds.length > 0;
+    const isMultiTransform = tool === 'transform' && selectedLayerIds.length > 1;
+    const preserveMultiSelection = hasActiveGroup || isMultiTransform;
+
     const stacked = getLayersAtPoint(pt.x, pt.y);
-    const chosenId = fallbackLayerId || stacked[0]?.id || sheet.layers[0]?.id;
+    let chosenId = fallbackLayerId || stacked[0]?.id || sheet.layers[0]?.id;
     if (!chosenId) return;
-    if (!selectedLayerIds.includes(chosenId)) {
+
+    if (preserveMultiSelection) {
+      const groupIdSet = new Set(hasActiveGroup ? activeGroupIds : selectedLayerIds);
+      const validMemberId =
+        (fallbackLayerId && groupIdSet.has(fallbackLayerId) ? fallbackLayerId : null) ||
+        stacked.find((l) => groupIdSet.has(l.id))?.id ||
+        (primarySelectedId && groupIdSet.has(primarySelectedId) ? primarySelectedId : null) ||
+        sheet.layers.find((l) => groupIdSet.has(l.id) && l.type !== 'background')?.id ||
+        null;
+      if (validMemberId) {
+        chosenId = validMemberId;
+      }
+    } else if (!selectedLayerIds.includes(chosenId)) {
       onSelectLayer(chosenId, 'single');
     }
     onOpenContextMenu(
@@ -5299,6 +5325,7 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                 >
                   <div
                     onPointerDown={beginGroupMove}
+                    onContextMenu={(e) => handleContextMenu(e, groupMemberLayers[0]?.id)}
                     className="pointer-events-auto absolute inset-0 bg-[#E5A93C]/[0.03] cursor-move"
                     style={{
                       borderStyle: 'solid',
@@ -5469,6 +5496,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                           sheet.layers
                         );
                       }}
+                      onContextMenu={(e) =>
+                        handleContextMenu(e, activeGroupIds[0] || selectedLayerIds[0])
+                      }
                       className="pointer-events-auto absolute inset-0 cursor-move"
                       style={
                         isWarped
@@ -5544,6 +5574,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                             sheet.layers
                           );
                         }}
+                        onContextMenu={(e) =>
+                          handleContextMenu(e, activeGroupIds[0] || selectedLayerIds[0])
+                        }
                         title="Drag to rotate (Shift = 15° snap)"
                         className="pointer-events-auto w-3 h-3 rounded-full bg-[#38bdf8] border border-[#0D0D0F] cursor-grab active:cursor-grabbing shadow"
                       />
@@ -5567,6 +5600,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                             sheet.layers
                           );
                         }}
+                        onContextMenu={(e) =>
+                          handleContextMenu(e, activeGroupIds[0] || selectedLayerIds[0])
+                        }
                         title="Drag to rotate (Shift = 15° snap)"
                         className="pointer-events-auto absolute w-6 h-6 cursor-grab active:cursor-grabbing"
                         style={{
@@ -5594,6 +5630,9 @@ export const CanvasEditor: React.FC<CanvasEditorProps> = ({
                             sheet.layers
                           );
                         }}
+                        onContextMenu={(e) =>
+                          handleContextMenu(e, activeGroupIds[0] || selectedLayerIds[0])
+                        }
                         title="Drag: Lock · Alt: Center · Shift: Free · Ctrl: Distort/Skew · Ctrl+Shift+Alt: Perspective"
                         className="pointer-events-auto absolute border border-[#0D0D0F] rounded-[1px]"
                         style={{

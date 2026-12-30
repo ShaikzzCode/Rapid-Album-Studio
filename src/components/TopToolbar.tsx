@@ -8,6 +8,7 @@ import {
   Check,
   FlipHorizontal,
   FlipVertical,
+  Home,
   Italic,
   Maximize2,
   Minus,
@@ -17,6 +18,7 @@ import {
   Share2,
   Shuffle,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Trash2,
   Undo2,
@@ -86,6 +88,8 @@ interface TopToolbarProps {
   onOpenAutoAlbum?: () => void;
   onSharePreview?: () => void;
   isSharingPreview?: boolean;
+  onOpenMobileController?: () => void;
+  onGoHome?: () => void;
   onRequestExitApp?: () => void;
   hasActiveDoc?: boolean;
   onExportPsd: () => void;
@@ -171,6 +175,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenAutoAlbum,
   onSharePreview,
   isSharingPreview = false,
+  onOpenMobileController,
+  onGoHome,
   onRequestExitApp,
   hasActiveDoc = true,
   onExportPsd,
@@ -260,9 +266,21 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       {/* Row 1: Classic Photoshop Menu Bar */}
       <div className="relative z-20 h-8 flex items-center justify-between px-3 border-b border-white/8 bg-[#141417]">
         <div className="flex items-center gap-1 relative">
-          <span className="text-[12px] font-semibold text-white tracking-tight mr-3 whitespace-nowrap">
+          <span className="text-[12px] font-semibold text-white tracking-tight mr-2 whitespace-nowrap">
             RapidAlbum Studio
           </span>
+
+          {onGoHome && (
+            <button
+              type="button"
+              onClick={onGoHome}
+              title="Return to Home Screen"
+              className="mr-1.5 flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-white/12 bg-white/5 text-zinc-200 hover:bg-[#E5A93C] hover:text-[#0D0D0F] hover:border-[#E5A93C] transition-colors whitespace-nowrap"
+            >
+              <Home className="w-3 h-3" />
+              <span>Home</span>
+            </button>
+          )}
 
           {openMenu && (
             <div className="fixed inset-0 z-[610]" onClick={() => setOpenMenu(null)} />
@@ -563,6 +581,18 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             <Share2 className="w-3 h-3" />
             <span>{isSharingPreview ? 'Copying…' : 'Share'}</span>
           </button>
+
+          {onOpenMobileController && (
+            <button
+              type="button"
+              onClick={() => onOpenMobileController()}
+              title="Open Mobile Controller QR (60fps Phone Mouse & Keys)"
+              className="ml-0.5 flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border border-sky-500/35 bg-sky-500/10 text-sky-200 hover:bg-sky-500/20 transition-colors whitespace-nowrap"
+            >
+              <Smartphone className="w-3 h-3" />
+              <span>Mobile</span>
+            </button>
+          )}
         </div>
 
         {/* Right summary & Exports */}
