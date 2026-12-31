@@ -52,6 +52,8 @@ interface BottomDockProps {
   onDockImagesWindow?: () => void;
   thumbSize?: number;
   onChangeThumbSize?: (size: number) => void;
+  sheetBoxCounts?: { total: number; portrait: number; landscape: number };
+  onFillSheetFromSelectedPhotos?: () => void;
   onApplyAsset: (asset: StudioAsset) => void;
   onBuilderCreateLayout: (count: number, side: BuilderSide, options: BuilderOptions) => void;
   onBuilderQuickClip: (side: BuilderSide, options: BuilderOptions) => void;
@@ -133,6 +135,8 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
   onDockImagesWindow,
   thumbSize: controlledThumbSize,
   onChangeThumbSize,
+  sheetBoxCounts,
+  onFillSheetFromSelectedPhotos,
   onApplyAsset,
   onBuilderCreateLayout,
   onBuilderQuickClip,
@@ -654,6 +658,31 @@ const BottomDockInner: React.FC<BottomDockProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {sheetBoxCounts && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span
+                    className="px-2 py-0.5 rounded bg-[#121215] border border-white/12 text-[10px] font-mono-tabular text-zinc-200 whitespace-nowrap"
+                    title="Clip boxes detected on the active sheet"
+                  >
+                    Sheet Boxes:{' '}
+                    <strong className="text-white">{sheetBoxCounts.total}</strong> (
+                    <span className="text-yellow-400">{sheetBoxCounts.portrait}P</span> ·{' '}
+                    <span className="text-zinc-300">{sheetBoxCounts.landscape}L</span>)
+                  </span>
+                  {onFillSheetFromSelectedPhotos && (
+                    <button
+                      type="button"
+                      onClick={onFillSheetFromSelectedPhotos}
+                      disabled={sheetBoxCounts.total === 0}
+                      title="Fill active sheet boxes with selected matching Portrait & Landscape images"
+                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[#E5A93C] hover:bg-[#f0b951] disabled:opacity-35 disabled:cursor-not-allowed text-[#0D0D0F] text-[10px] font-bold whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      <Sparkles className="w-2.5 h-2.5" />
+                      Fill
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="flex items-center gap-1 bg-[#121215] px-1.5 py-0.5 rounded border border-white/10">
                 <button
                   type="button"

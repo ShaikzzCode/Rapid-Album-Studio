@@ -1,13 +1,16 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import JSZip from 'jszip';
 import {
   ArrowLeft,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   FolderOpen,
   FolderOutput,
   Image as ImageIcon,
   Lock,
   RefreshCw,
+  RotateCcw,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -76,6 +79,15 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
   const [downloadZipInWeb, setDownloadZipInWeb] = useState<boolean>(false);
 
   const [plans, setPlans] = useState<AutoSheetPlan[]>([]);
+  const [previewPage, setPreviewPage] = useState<number>(0);
+  const PREVIEW_PAGE_SIZE = 10;
+  const [customOutputDir, setCustomOutputDir] = useState<string>(() => {
+    try {
+      return localStorage.getItem(OUTPUT_DIR_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [draggedChip, setDraggedChip] = useState<DragChipRef | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -116,7 +128,56 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
   const autoOutputDir = photoFolderPath?.trim()
     ? joinPath(photoFolderPath.trim(), 'Rapid Work')
     : '';
-  const autoJpgsDir = autoOutputDir ? joinPath(autoOutputDir, 'Jpgs') : '';
+  const effectiveOutputDir = customOutputDir.trim() || autoOutputDir;
+  const effectiveJpgsDir = effectiveOutputDir ? joinPath(effectiveOutputDir, 'Jpgs') : '';
+
+  const handlePickCustomOutputDir = async () => {
+    if (window.rapidElectron?.openFolderDialog) {
+      const picked = await window.rapidElectron.openFolderDialog({
+        title: 'Choose Output Folder for Auto Album Sheets',
+        memoryKey: 'auto-album-output',
+        defaultPath: effectiveOutputDir || undefined,
+      });
+      if (picked && typeof picked === 'string') {
+        const clean = picked.trim();
+        setCustomOutputDir(clean);
+        try {
+          localStorage.setItem(OUTPUT_DIR_KEY, clean);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    try {
+      const res = await fetch('/api/fs/pick-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Choose Output Folder for Auto Album Sheets',
+          defaultPath: effectiveOutputDir || undefined,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { path?: string };
+        if (data.path) {
+          setCustomOutputDir(data.path);
+          localStorage.setItem(OUTPUT_DIR_KEY, data.path);
+        }
+      }
+    } catch {
+      // ignore in pure web mode
+    }
+  };
+
+  const handleResetOutputDir = () => {
+    setCustomOutputDir('');
+    try {
+      localStorage.removeItem(OUTPUT_DIR_KEY);
+    } catch {
+      // ignore
+    }
+  };
 
   const buildFreshPlan = (): AutoSheetPlan[] => {
     const safeSheets = Math.max(1, Math.min(200, Math.round(sheetCount) || 1));
@@ -131,6 +192,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
   const handleOpenPreview = () => {
     if (photos.length === 0) return;
     setPlans(buildFreshPlan());
+    setPreviewPage(0);
     setStep('preview');
   };
 
@@ -142,7 +204,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
     const created: AlbumSheet[] = [];
     const usedIds = new Set<string>();
 
-    const shouldElectronWrite = isElectronSave && Boolean(autoOutputDir);
+    const shouldElectronWrite = isElectronSave && Boolean(effectiveOutputDir);
     const shouldWebZip = !shouldElectronWrite && downloadZipInWeb;
     const zip = shouldWebZip ? new JSZip() : null;
 
@@ -164,7 +226,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           clipAsSmartObject
         );
 
-        // Save PSD into <ImagesFolder>\Rapid Work\ + 250 DPI JPG into <ImagesFolder>\Rapid Work\Jpgs\
+        // Save PSD into output folder + 250 DPI JPG into output\Jpgs\
         if (shouldElectronWrite || zip) {
           setGenProgress({
             done: i,
@@ -175,8 +237,8 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           const jpgBytes = await buildSheetJpgBytes(built, 250, 0.93);
 
           if (shouldElectronWrite && window.rapidElectron?.saveBinary) {
-            const psdPath = joinPath(autoOutputDir, `${fileBase}.psd`);
-            const jpgPath = joinPath(autoJpgsDir, `${fileBase}.jpg`);
+            const psdPath = joinPath(effectiveOutputDir, `${fileBase}.psd`);
+            const jpgPath = joinPath(effectiveJpgsDir, `${fileBase}.jpg`);
             await window.rapidElectron.saveBinary(psdPath, psdBuffer);
             await window.rapidElectron.saveBinary(jpgPath, jpgBytes);
             built.filePath = psdPath;
@@ -218,7 +280,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
       }
 
       const savedDir = shouldElectronWrite
-        ? autoOutputDir
+        ? effectiveOutputDir
         : zip
         ? 'RapidAlbum_Sheets.zip'
         : null;
@@ -342,7 +404,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
             onChange={(e) => handleChangeSideLayout(plan.id, side, e.target.value)}
             className="text-[10.5px] bg-[#1e1e24] border border-white/15 rounded px-2 py-1 text-zinc-200 focus:outline-none focus:border-[#E5A93C] max-w-[205px]"
           >
-            <optgroup label="Layout Builder (No 2 / 3)">
+            <optgroup label="Layout Builder (No 2 / 3 / 6)">
               {layoutOptions
                 .filter((o) => o.kind === 'builder')
                 .map((opt) => (
@@ -398,6 +460,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
                     alt={photo.name}
                     className="w-7 h-7 rounded-sm object-cover shrink-0 bg-black/40"
                     loading="lazy"
+                    decoding="async"
                   />
                   <div className="min-w-0 leading-tight">
                     <div className="truncate font-medium">{photo.name}</div>
@@ -414,13 +477,18 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
     );
   };
 
-  const displayOutputText = autoOutputDir
-    ? autoOutputDir
+  const displayOutputText = effectiveOutputDir
+    ? effectiveOutputDir
     : photoFolderName
     ? `${photoFolderName}\\Rapid Work`
     : downloadZipInWeb
     ? 'RapidAlbum_Sheets.zip'
     : 'Auto-created inside loaded Images folder (Rapid Work)';
+
+  const totalPreviewPages = Math.max(1, Math.ceil(plans.length / PREVIEW_PAGE_SIZE));
+  const safePreviewPage = Math.min(previewPage, totalPreviewPages - 1);
+  const pageStart = safePreviewPage * PREVIEW_PAGE_SIZE;
+  const visiblePlans = plans.slice(pageStart, pageStart + PREVIEW_PAGE_SIZE);
 
   return (
     <div className="fixed inset-0 z-[920] flex items-center justify-center bg-black/70 backdrop-blur-[2px] p-4">
@@ -570,7 +638,7 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[12px] font-semibold text-white">
-                    Auto Output Path (Rapid Work)
+                    {customOutputDir ? 'Custom Output Path' : 'Auto Output Path (Rapid Work)'}
                   </div>
                   <div
                     className="text-[10.5px] text-emerald-300 mt-0.5 truncate font-mono-tabular"
@@ -579,10 +647,27 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
                     {displayOutputText}
                   </div>
                 </div>
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10.5px] font-medium shrink-0">
-                  <FolderOutput className="w-3 h-3" />
-                  Auto
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {customOutputDir && (
+                    <button
+                      type="button"
+                      onClick={handleResetOutputDir}
+                      title="Reset to default <ImagesFolder>\Rapid Work"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/8 hover:bg-white/15 border border-white/12 text-zinc-300 text-[10.5px] font-medium"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Auto
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handlePickCustomOutputDir()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[10.5px] font-semibold transition-colors"
+                  >
+                    <FolderOutput className="w-3 h-3" />
+                    Change Folder
+                  </button>
+                </div>
               </div>
               <p className="text-[10px] text-zinc-400 mt-2">
                 Automatically saves PSDs in <code className="font-mono-tabular text-zinc-200">&lt;ImagesFolder&gt;\Rapid Work\</code> and{' '}
@@ -659,11 +744,11 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
             </div>
 
             <div className="text-[10.5px] text-zinc-400 bg-white/5 rounded-lg px-3 py-2 border border-white/8">
-              Using <strong className="text-zinc-200">Builder presets 1, 4–9</strong> (2 &amp; 3 excluded)
+              Using <strong className="text-zinc-200">Builder presets 1, 4, 5, 7, 8, 9</strong> (2, 3, 6 excluded)
               {loadedLayouts.length > 0 && (
                 <>
                   {' '}
-                  + <strong className="text-zinc-200">{loadedLayouts.length} Loaded Layouts</strong>
+                  + <strong className="text-zinc-200">{loadedLayouts.length} Loaded Layouts</strong> (random mix)
                 </>
               )}
               . Avg ~<strong className="text-zinc-200">{(stats.total / Math.max(1, sheetCount)).toFixed(1)}</strong> photos/sheet.
@@ -671,16 +756,42 @@ export const AutoAlbumModal: React.FC<AutoAlbumModalProps> = ({
           </div>
         ) : (
           <div className="flex-1 min-h-0 flex flex-col">
-            <div className="px-4 py-2 bg-[#16161b] border-b border-white/10 flex items-center justify-between gap-3 text-[11px]">
+            <div className="px-4 py-2 bg-[#16161b] border-b border-white/10 flex flex-wrap items-center justify-between gap-3 text-[11px]">
               <span className="text-zinc-400 truncate">
-                Auto Output: <strong className="text-emerald-300 font-mono-tabular">{displayOutputText}</strong>
+                Output: <strong className="text-emerald-300 font-mono-tabular">{displayOutputText}</strong>
                 <span className="ml-2 text-zinc-300">(PSDs + Jpgs\ @ 250 DPI)</span>
               </span>
+              {totalPreviewPages > 1 && (
+                <div className="flex items-center gap-1.5 shrink-0 font-mono-tabular text-[10.5px]">
+                  <button
+                    type="button"
+                    disabled={safePreviewPage === 0}
+                    onClick={() => setPreviewPage((p) => Math.max(0, p - 1))}
+                    className="p-1 rounded bg-white/8 hover:bg-white/15 border border-white/12 text-zinc-200 disabled:opacity-35"
+                    title="Previous page"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="text-zinc-300 px-1">
+                    Sheets {pageStart + 1}–{Math.min(plans.length, pageStart + PREVIEW_PAGE_SIZE)} of {plans.length}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safePreviewPage >= totalPreviewPages - 1}
+                    onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages - 1, p + 1))}
+                    className="p-1 rounded bg-white/8 hover:bg-white/15 border border-white/12 text-zinc-200 disabled:opacity-35"
+                    title="Next page"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
             <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3 bg-[#111114]">
-              {plans.map((plan) => (
+              {visiblePlans.map((plan) => (
                 <div
                   key={plan.id}
+                  style={{ contentVisibility: 'auto', containIntrinsicSize: '150px' }}
                   className="rounded-lg border border-white/12 bg-[#1a1a20] p-3"
                 >
                   <div className="flex items-center justify-between mb-2">

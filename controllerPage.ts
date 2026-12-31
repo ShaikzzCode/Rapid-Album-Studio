@@ -377,6 +377,220 @@ export function getControllerHtml(): string {
     color: #fde68a; text-align: center; flex-shrink: 0;
   }
   .warn-banner.show { display: block; }
+
+  /* TAB 3: INTERACTIVE WORKSPACE */
+  #panel-workspace { padding: 6px 8px 8px; gap: 6px; overflow: hidden; }
+  .ws-topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    flex-shrink: 0;
+  }
+  .ws-sheet-title {
+    font-size: 11px; font-weight: 800; color: #f4f4f5;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0;
+  }
+  .ws-pill-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: #181a22; color: #d4d4d8;
+    font-size: 9.5px; font-weight: 700; padding: 4px 8px; border-radius: 7px;
+    cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .ws-pill-btn.active {
+    background: rgba(229,169,60,0.2); border-color: #e5a93c; color: #fde68a;
+    box-shadow: 0 0 10px rgba(229,169,60,0.28);
+  }
+  .ws-pill-btn.cyan.active {
+    background: rgba(56,189,248,0.2); border-color: #38bdf8; color: #e0f2fe;
+  }
+  .ws-stage-wrap {
+    position: relative; flex: 0 0 34%; min-height: 118px; max-height: 245px;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 50%, #1c1e26 0%, #101116 100%);
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 6px;
+    overflow: hidden; touch-action: none;
+  }
+  .ws-stage-wrap.drop-sheet {
+    border-color: #e5a93c; box-shadow: inset 0 0 24px rgba(229,169,60,0.18), 0 0 0 1px #e5a93c;
+  }
+  .ws-sheet {
+    position: relative; background: #18181f; border-radius: 3px;
+    box-shadow: 0 8px 26px rgba(0,0,0,0.65); overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.16);
+  }
+  .ws-sheet-img {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: fill; pointer-events: none; display: block;
+  }
+  .ws-sheet-empty {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 700; color: rgba(255,255,255,0.32); pointer-events: none;
+    text-align: center; padding: 8px;
+  }
+  .ws-layer-hit {
+    position: absolute; border: 1px dashed rgba(255,255,255,0.28);
+    background: rgba(255,255,255,0.02); cursor: pointer;
+    box-sizing: border-box; transform-origin: center center;
+  }
+  .ws-layer-hit.clip-box { border-color: rgba(229,169,60,0.52); }
+  .ws-layer-hit.clip-box.filled { border-color: rgba(16,185,129,0.5); border-style: solid; }
+  .ws-layer-hit.selected {
+    border: 2px solid #38bdf8; background: rgba(56,189,248,0.16);
+    box-shadow: 0 0 0 1px rgba(56,189,248,0.45); z-index: 8;
+  }
+  .ws-layer-hit.drop-hover {
+    border: 2.5px solid #e5a93c !important; background: rgba(229,169,60,0.32) !important;
+    box-shadow: 0 0 16px rgba(229,169,60,0.65); z-index: 12;
+  }
+  .ws-order-badge {
+    position: absolute; top: 2px; left: 2px; min-width: 16px; height: 16px;
+    border-radius: 999px; background: #e5a93c; color: #111216;
+    font-size: 9.5px; font-weight: 900; display: flex; align-items: center; justify-content: center;
+    padding: 0 3px; pointer-events: none; box-shadow: 0 1px 4px rgba(0,0,0,0.6);
+  }
+  .ws-layer-label {
+    position: absolute; bottom: 1px; right: 2px; max-width: 92%;
+    font-size: 7px; font-weight: 700; color: rgba(255,255,255,0.8);
+    background: rgba(0,0,0,0.55); padding: 0 3px; border-radius: 2px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none;
+  }
+
+  .ws-toast {
+    display: none; position: absolute; top: 6px; left: 50%; transform: translateX(-50%);
+    z-index: 30; background: rgba(15,16,22,0.94); border: 1px solid rgba(229,169,60,0.55);
+    color: #fef3c7; font-size: 10px; font-weight: 700; padding: 4px 10px;
+    border-radius: 999px; white-space: nowrap; max-width: 92%;
+    overflow: hidden; text-overflow: ellipsis; pointer-events: none;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.6);
+  }
+  .ws-toast.show { display: block; }
+
+  .ws-dock {
+    flex: 1; min-height: 0; display: flex; flex-direction: column;
+    background: #13151b; border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 12px; overflow: hidden;
+  }
+  .ws-subtabs {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 6px; border-bottom: 1px solid rgba(255,255,255,0.08);
+    background: rgba(255,255,255,0.03); gap: 5px; flex-shrink: 0;
+  }
+  .ws-subtab-group { display: flex; gap: 3px; }
+  .ws-subtab {
+    border: 0; background: transparent; color: #a1a1aa; font-size: 10px; font-weight: 700;
+    padding: 5px 9px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+  }
+  .ws-subtab.active { background: #e5a93c; color: #12100a; }
+  .ws-filter-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    padding: 5px 6px; border-bottom: 1px solid rgba(255,255,255,0.06);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .ws-filters { display: flex; gap: 4px; }
+  .ws-fbtn {
+    border: 1px solid rgba(255,255,255,0.12); background: #191b22; color: #a1a1aa;
+    font-size: 9.5px; font-weight: 700; padding: 3px 8px; border-radius: 999px; cursor: pointer;
+  }
+  .ws-fbtn.active { background: rgba(56,189,248,0.18); border-color: #38bdf8; color: #e0f2fe; }
+  .ws-box-badge {
+    font-size: 9px; font-weight: 800; color: #e4e4e7; background: #191b22;
+    border: 1px solid rgba(255,255,255,0.14); border-radius: 6px; padding: 3px 6px;
+    white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums;
+  }
+  .ws-fill-btn {
+    border: 0; background: #e5a93c; color: #12100a; font-size: 9.5px; font-weight: 900;
+    padding: 4px 8px; border-radius: 7px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .ws-fill-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .ws-batch-bar {
+    display: none; align-items: center; justify-content: space-between; gap: 5px;
+    padding: 5px 6px; background: rgba(229,169,60,0.08);
+    border-bottom: 1px solid rgba(229,169,60,0.28); flex-shrink: 0;
+  }
+  .ws-batch-bar.show { display: flex; }
+  .ws-act-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: #1b1e27; color: #e4e4e7;
+    font-size: 9.5px; font-weight: 800; padding: 5px 8px; border-radius: 7px;
+    cursor: pointer; white-space: nowrap;
+  }
+  .ws-act-btn.primary {
+    background: #e5a93c; border-color: #e5a93c; color: #12100a; flex: 1;
+  }
+  .ws-act-btn.primary:disabled { opacity: 0.45; }
+  .ws-act-btn.used { border-color: rgba(16,185,129,0.45); color: #6ee7b7; background: rgba(16,185,129,0.12); }
+  .ws-act-btn.unused { border-color: rgba(244,63,94,0.4); color: #fda4af; background: rgba(244,63,94,0.1); }
+
+  .ws-grid-scroll {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .ws-img-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 6px;
+  }
+  .ws-tpl-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 7px;
+  }
+  .ws-photo-card {
+    position: relative; border-radius: 6px; overflow: hidden; cursor: pointer;
+    display: flex; flex-direction: column; background: #1e1e24;
+    border: 2px solid #33333d; touch-action: pan-y;
+  }
+  .ws-photo-card.border-yellow { border-color: #facc15; background: #713f12; }
+  .ws-photo-card.border-red { border-color: #ef4444; background: #7f1d1d; }
+  .ws-photo-card.used { opacity: 0.52; }
+  .ws-photo-card.selected {
+    box-shadow: 0 0 0 2px #38bdf8, 0 0 12px rgba(56,189,248,0.55); opacity: 1;
+  }
+  .ws-photo-thumb {
+    width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block;
+    background: #14151a; pointer-events: none;
+  }
+  .ws-photo-name {
+    font-size: 8px; font-weight: 600; color: #f4f4f5; padding: 2px 3px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center;
+    background: rgba(0,0,0,0.45); pointer-events: none;
+  }
+  .ws-used-tag {
+    position: absolute; top: 2px; right: 2px; font-size: 7px; font-weight: 900;
+    background: rgba(16,185,129,0.92); color: #052e1e; padding: 1px 4px;
+    border-radius: 3px; pointer-events: none;
+  }
+  .ws-sel-num {
+    position: absolute; top: 2px; left: 2px; min-width: 16px; height: 16px;
+    border-radius: 999px; background: #38bdf8; color: #041b28;
+    font-size: 9px; font-weight: 900; display: flex; align-items: center; justify-content: center;
+    padding: 0 3px; pointer-events: none; box-shadow: 0 1px 4px rgba(0,0,0,0.65);
+  }
+  .ws-tpl-card {
+    position: relative; border-radius: 7px; overflow: hidden; cursor: pointer;
+    background: #1a1c24; border: 1px solid rgba(255,255,255,0.12);
+    display: flex; flex-direction: column; touch-action: pan-y;
+  }
+  .ws-tpl-card:active { border-color: #e5a93c; }
+  .ws-tpl-thumb {
+    width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block;
+    background: #111218; pointer-events: none;
+  }
+  .ws-tpl-meta {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    padding: 4px 6px; pointer-events: none;
+  }
+  .ws-tpl-name {
+    font-size: 9px; font-weight: 700; color: #f4f4f5;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1;
+  }
+  .ws-tpl-slots {
+    font-size: 8px; font-weight: 800; color: #fde68a; background: rgba(229,169,60,0.18);
+    padding: 1px 4px; border-radius: 4px; white-space: nowrap;
+  }
+  .ws-empty {
+    height: 100%; min-height: 80px; display: flex; align-items: center; justify-content: center;
+    font-size: 11px; color: #71717a; text-align: center; padding: 12px;
+  }
+  .ws-drag-ghost {
+    position: fixed; z-index: 9999; width: 68px; height: 52px; border-radius: 7px;
+    overflow: hidden; border: 2px solid #38bdf8; background: #14161e;
+    pointer-events: none; transform: translate(-50%, -115%);
+    box-shadow: 0 12px 28px rgba(0,0,0,0.75); display: none;
+  }
+  .ws-drag-ghost img { width: 100%; height: 100%; object-fit: cover; display: block; }
 </style>
 </head>
 <body>
@@ -391,6 +605,7 @@ export function getControllerHtml(): string {
       <div class="tabs">
         <button type="button" class="tab-btn active" data-tab="mouse">Mouse</button>
         <button type="button" class="tab-btn" data-tab="studio">Studio</button>
+        <button type="button" class="tab-btn" data-tab="workspace">Canvas</button>
       </div>
     </div>
   </div>
@@ -500,6 +715,66 @@ export function getControllerHtml(): string {
       </div>
     </div>
   </div>
+
+  <!-- TAB 3: INTERACTIVE WORKSPACE (TOP SHEET + BOTTOM IMAGES / LAYOUTS / PSDs) -->
+  <div id="panel-workspace" class="panel">
+    <div class="ws-topbar">
+      <div id="wsSheetTitle" class="ws-sheet-title">No Active Sheet</div>
+      <span id="wsBoxBadge" class="ws-box-badge">Boxes: 0P · 0L</span>
+      <button type="button" id="btnWsFillSheet" class="ws-fill-btn" disabled>Fill</button>
+      <button type="button" id="btnWsMultiLayer" class="ws-pill-btn">Multi</button>
+      <button type="button" id="btnWsClearLayers" class="ws-pill-btn" style="display:none;">Clear</button>
+      <button type="button" id="btnWsRefresh" class="ws-pill-btn" title="Refresh Workspace">↻</button>
+    </div>
+
+    <div id="wsStageWrap" class="ws-stage-wrap">
+      <div id="wsToast" class="ws-toast"></div>
+      <div id="wsSheet" class="ws-sheet" style="width:100%;height:100%;">
+        <img id="wsSheetImg" class="ws-sheet-img" alt="" style="display:none;" />
+        <div id="wsSheetEmpty" class="ws-sheet-empty">Open a sheet on PC Studio to preview &amp; clip</div>
+        <div id="wsLayerOverlay" style="position:absolute;inset:0;"></div>
+      </div>
+    </div>
+
+    <div class="ws-dock">
+      <div class="ws-subtabs">
+        <div class="ws-subtab-group">
+          <button type="button" class="ws-subtab active" data-wstab="images">Images</button>
+          <button type="button" class="ws-subtab" data-wstab="layouts">Layouts</button>
+          <button type="button" class="ws-subtab" data-wstab="psds">PSDs</button>
+        </div>
+        <button type="button" id="btnWsMultiPhoto" class="ws-pill-btn cyan" style="display:inline-flex;">Pick N</button>
+      </div>
+
+      <div id="wsFilterBar" class="ws-filter-bar">
+        <div class="ws-filters">
+          <button type="button" class="ws-fbtn active" data-wsfilter="all">All</button>
+          <button type="button" class="ws-fbtn" data-wsfilter="unused">Not Used</button>
+          <button type="button" class="ws-fbtn" data-wsfilter="used">Used</button>
+        </div>
+        <span id="wsPhotoHint" style="font-size:8.5px;color:#71717a;">Dbl-tap clip · Hold drag</span>
+      </div>
+
+      <div id="wsTplFilterBar" class="ws-filter-bar" style="display:none;">
+        <div class="ws-filters">
+          <button type="button" class="ws-fbtn active" data-wstplfilter="match">Matched Only</button>
+          <button type="button" class="ws-fbtn" data-wstplfilter="all">Show All</button>
+        </div>
+        <span id="wsTplMatchHint" style="font-size:8.5px;color:#e5a93c;font-weight:700;">Sel: 0P · 0L</span>
+      </div>
+
+      <div id="wsBatchBar" class="ws-batch-bar">
+        <button type="button" id="btnWsBatchClip" class="ws-act-btn primary">Clip 0 to 0 Layers</button>
+        <button type="button" id="btnWsMarkUsed" class="ws-act-btn used">--&gt; Used</button>
+        <button type="button" id="btnWsMarkUnused" class="ws-act-btn unused">--&gt; Not Used</button>
+      </div>
+
+      <div id="wsGridScroll" class="ws-grid-scroll">
+        <div id="wsGridContent"></div>
+      </div>
+    </div>
+  </div>
+  <div id="wsDragGhost" class="ws-drag-ghost"><img id="wsDragGhostImg" alt="" /></div>
 </div>
 
 <script>
@@ -825,6 +1100,11 @@ export function getControllerHtml(): string {
           setStatus('ok', 'Connected (' + (msg.connectedCount || 1) + ')' + extra);
         } else if (msg.t === 'config') {
           applyConfigPayload(msg);
+        } else if (msg.t === 'ws_items_sync') {
+          handleWsItemsSync(msg);
+        } else if (msg.t === 'preview') {
+          if (msg.previewUrl) updateWsPreview(msg.previewUrl);
+          else if (msg.jpeg) updateWsPreview(msg.jpeg);
         }
       } catch(e) {}
     };
@@ -845,7 +1125,13 @@ export function getControllerHtml(): string {
       this.classList.add('active');
       document.getElementById('panel-mouse').classList.toggle('active', target === 'mouse');
       document.getElementById('panel-studio').classList.toggle('active', target === 'studio');
+      document.getElementById('panel-workspace').classList.toggle('active', target === 'workspace');
       if (target === 'studio') renderStudioList();
+      if (target === 'workspace') {
+        fitWsSheetBox();
+        if (!wsItemsLoaded) fetchWsItems(true);
+        else renderWsSheet();
+      }
       haptic(8);
     });
   }
@@ -1643,6 +1929,744 @@ export function getControllerHtml(): string {
   fetch('/api/controller/config').then(function(r) { return r.json(); }).then(function(cfg) {
     if (cfg) applyConfigPayload(cfg);
   }).catch(function(){});
+
+  // ── INTERACTIVE WORKSPACE ENGINE (Canvas + Images / Layouts / PSDs + Touch Drag-Drop) ──
+  var wsState = {
+    sheet: {
+      id: '',
+      title: 'No Active Sheet',
+      workWidth: 36,
+      workHeight: 12,
+      layers: [],
+      boxCounts: { total: 0, portrait: 0, landscape: 0 }
+    },
+    images: [],
+    layouts: [],
+    psds: [],
+    previewUrl: '',
+    listVersion: -1,
+    activeSubTab: 'images',
+    filter: 'all',
+    tplFilterMode: 'match',
+    multiLayerMode: false,
+    multiPhotoMode: false,
+    selectedLayerOrder: [],
+    selectedPhotoOrder: []
+  };
+  var wsItemsLoaded = false;
+  var wsToastTimer = null;
+  var wsSheetTitleEl = document.getElementById('wsSheetTitle');
+  var wsBoxBadgeEl = document.getElementById('wsBoxBadge');
+  var btnWsFillSheet = document.getElementById('btnWsFillSheet');
+  var wsStageWrapEl = document.getElementById('wsStageWrap');
+  var wsSheetEl = document.getElementById('wsSheet');
+  var wsSheetImgEl = document.getElementById('wsSheetImg');
+  var wsSheetEmptyEl = document.getElementById('wsSheetEmpty');
+  var wsLayerOverlayEl = document.getElementById('wsLayerOverlay');
+  var wsToastEl = document.getElementById('wsToast');
+  var btnWsMultiLayer = document.getElementById('btnWsMultiLayer');
+  var btnWsClearLayers = document.getElementById('btnWsClearLayers');
+  var btnWsRefresh = document.getElementById('btnWsRefresh');
+  var btnWsMultiPhoto = document.getElementById('btnWsMultiPhoto');
+  var wsFilterBarEl = document.getElementById('wsFilterBar');
+  var wsTplFilterBarEl = document.getElementById('wsTplFilterBar');
+  var wsTplMatchHintEl = document.getElementById('wsTplMatchHint');
+  var wsBatchBarEl = document.getElementById('wsBatchBar');
+  var btnWsBatchClip = document.getElementById('btnWsBatchClip');
+  var btnWsMarkUsed = document.getElementById('btnWsMarkUsed');
+  var btnWsMarkUnused = document.getElementById('btnWsMarkUnused');
+  var wsGridContentEl = document.getElementById('wsGridContent');
+  var wsDragGhostEl = document.getElementById('wsDragGhost');
+  var wsDragGhostImgEl = document.getElementById('wsDragGhostImg');
+
+  function showWsToast(text) {
+    wsToastEl.textContent = text;
+    wsToastEl.classList.add('show');
+    if (wsToastTimer) clearTimeout(wsToastTimer);
+    wsToastTimer = setTimeout(function() { wsToastEl.classList.remove('show'); }, 2200);
+  }
+
+  function sendWsAction(payload) {
+    var packet = Object.assign({ t: 'ws_action' }, payload);
+    if (ws && wsOpen && ws.readyState === 1) {
+      try {
+        ws.send(JSON.stringify(packet));
+        return;
+      } catch(e) {}
+    }
+    fetch('/api/controller/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).catch(function(){});
+  }
+
+  function updateWsPreview(url) {
+    if (!url) return;
+    wsState.previewUrl = url;
+    wsSheetImgEl.onload = function() {
+      wsSheetImgEl.style.display = 'block';
+      wsSheetEmptyEl.style.display = 'none';
+    };
+    wsSheetImgEl.src = url;
+  }
+
+  function fitWsSheetBox() {
+    var rect = wsStageWrapEl.getBoundingClientRect();
+    var availW = Math.max(80, rect.width - 14);
+    var availH = Math.max(60, rect.height - 14);
+    var sw = Math.max(1, wsState.sheet.workWidth || 36);
+    var sh = Math.max(1, wsState.sheet.workHeight || 12);
+    var aspect = sw / sh;
+    var w = availW;
+    var h = w / aspect;
+    if (h > availH) {
+      h = availH;
+      w = h * aspect;
+    }
+    wsSheetEl.style.width = Math.round(w) + 'px';
+    wsSheetEl.style.height = Math.round(h) + 'px';
+  }
+
+  window.addEventListener('resize', function() {
+    if (document.getElementById('panel-workspace').classList.contains('active')) {
+      fitWsSheetBox();
+    }
+  });
+
+  function getSelectedPhotoOrientCounts() {
+    var map = {};
+    for (var i = 0; i < wsState.images.length; i++) map[wsState.images[i].id] = wsState.images[i];
+    var p = 0;
+    var l = 0;
+    for (var j = 0; j < wsState.selectedPhotoOrder.length; j++) {
+      var im = map[wsState.selectedPhotoOrder[j]];
+      if (!im) continue;
+      if (im.orientation === 'portrait') p++;
+      else l++;
+    }
+    return { total: p + l, portrait: p, landscape: l };
+  }
+
+  function getActiveBoxCounts() {
+    if (wsState.sheet && wsState.sheet.boxCounts) {
+      return wsState.sheet.boxCounts;
+    }
+    var layers = (wsState.sheet && wsState.sheet.layers) || [];
+    var p = 0;
+    var l = 0;
+    for (var i = 0; i < layers.length; i++) {
+      var ly = layers[i];
+      if (!ly.isClipBox && !ly.isShapeLayer) continue;
+      var aspect = (ly.h * (wsState.sheet.workHeight || 12)) / Math.max(0.01, ly.w * (wsState.sheet.workWidth || 36));
+      if (aspect > 1.04) p++;
+      else l++;
+    }
+    return { total: p + l, portrait: p, landscape: l };
+  }
+
+  function renderWsSubTabCounts() {
+    var imgCount = wsState.images.length;
+    var layCount = wsState.layouts.length;
+    var psdCount = wsState.psds.length;
+    var used = 0;
+    for (var i = 0; i < imgCount; i++) if (wsState.images[i].isUsed) used++;
+    var unused = imgCount - used;
+    var selC = getSelectedPhotoOrientCounts();
+    var boxC = getActiveBoxCounts();
+
+    wsBoxBadgeEl.textContent = 'Boxes: ' + boxC.portrait + 'P · ' + boxC.landscape + 'L';
+    btnWsFillSheet.disabled = boxC.total === 0;
+
+    var stabs = document.querySelectorAll('.ws-subtab[data-wstab]');
+    for (var s = 0; s < stabs.length; s++) {
+      var tab = stabs[s].getAttribute('data-wstab');
+      stabs[s].classList.toggle('active', tab === wsState.activeSubTab);
+      if (tab === 'images') stabs[s].textContent = 'Images (' + imgCount + ')';
+      if (tab === 'layouts') stabs[s].textContent = 'Layouts (' + layCount + ')';
+      if (tab === 'psds') stabs[s].textContent = 'PSDs (' + psdCount + ')';
+    }
+    var fbtns = document.querySelectorAll('.ws-fbtn[data-wsfilter]');
+    for (var f = 0; f < fbtns.length; f++) {
+      var fv = fbtns[f].getAttribute('data-wsfilter');
+      fbtns[f].classList.toggle('active', fv === wsState.filter);
+      if (fv === 'all') fbtns[f].textContent = 'All (' + imgCount + ')';
+      if (fv === 'unused') fbtns[f].textContent = 'Not Used (' + unused + ')';
+      if (fv === 'used') fbtns[f].textContent = 'Used (' + used + ')';
+    }
+    var tfbtns = document.querySelectorAll('.ws-fbtn[data-wstplfilter]');
+    for (var tf = 0; tf < tfbtns.length; tf++) {
+      var tv = tfbtns[tf].getAttribute('data-wstplfilter');
+      tfbtns[tf].classList.toggle('active', tv === wsState.tplFilterMode);
+    }
+    wsTplMatchHintEl.textContent = 'Sel: ' + selC.portrait + 'P · ' + selC.landscape + 'L';
+    btnWsMultiPhoto.style.display = wsState.activeSubTab === 'images' ? 'inline-flex' : 'none';
+    wsFilterBarEl.style.display = wsState.activeSubTab === 'images' ? 'flex' : 'none';
+    wsTplFilterBarEl.style.display = (wsState.activeSubTab === 'layouts' || wsState.activeSubTab === 'psds') ? 'flex' : 'none';
+  }
+
+  function renderWsBatchBar() {
+    var np = wsState.selectedPhotoOrder.length;
+    var nl = wsState.selectedLayerOrder.length;
+    var show = wsState.activeSubTab === 'images' && (np > 0 || nl > 1);
+    wsBatchBarEl.classList.toggle('show', show);
+    btnWsMultiLayer.classList.toggle('active', wsState.multiLayerMode);
+    btnWsClearLayers.style.display = nl > 0 ? 'inline-flex' : 'none';
+    btnWsMultiPhoto.classList.toggle('active', wsState.multiPhotoMode);
+    btnWsBatchClip.textContent = 'Clip ' + np + ' to ' + nl + ' Layer' + (nl === 1 ? '' : 's');
+    btnWsBatchClip.disabled = !(np > 0 && nl > 0 && np === nl);
+    btnWsMarkUsed.disabled = np === 0;
+    btnWsMarkUnused.disabled = np === 0;
+  }
+
+  function renderWsSheet() {
+    wsSheetTitleEl.textContent = wsState.sheet.title || 'Sheet';
+    var boxC = getActiveBoxCounts();
+    wsBoxBadgeEl.textContent = 'Boxes: ' + boxC.portrait + 'P · ' + boxC.landscape + 'L';
+    btnWsFillSheet.disabled = boxC.total === 0;
+    fitWsSheetBox();
+    var layers = wsState.sheet.layers || [];
+    wsSheetEmptyEl.style.display = (wsState.previewUrl || layers.length > 0) ? 'none' : 'flex';
+    wsLayerOverlayEl.innerHTML = '';
+
+    var orderMap = {};
+    for (var o = 0; o < wsState.selectedLayerOrder.length; o++) {
+      orderMap[wsState.selectedLayerOrder[o]] = o + 1;
+    }
+
+    for (var i = 0; i < layers.length; i++) {
+      var l = layers[i];
+      var hit = document.createElement('div');
+      var ord = orderMap[l.id] || 0;
+      var cls = 'ws-layer-hit';
+      if (l.isClipBox) cls += ' clip-box';
+      if (l.hasPhoto) cls += ' filled';
+      if (ord > 0) cls += ' selected';
+      hit.className = cls;
+      hit.setAttribute('data-layer-id', l.id);
+      hit.style.left = (l.x * 100) + '%';
+      hit.style.top = (l.y * 100) + '%';
+      hit.style.width = Math.max(2, l.w * 100) + '%';
+      hit.style.height = Math.max(2, l.h * 100) + '%';
+      if (l.rotation) hit.style.transform = 'rotate(' + l.rotation + 'deg)';
+      hit.style.zIndex = ord > 0 ? String(10 + ord) : String(2 + Math.min(i, 6));
+
+      if (ord > 0) {
+        var bd = document.createElement('span');
+        bd.className = 'ws-order-badge';
+        bd.textContent = String(ord);
+        hit.appendChild(bd);
+      }
+      if (l.isClipBox || ord > 0) {
+        var lb = document.createElement('span');
+        lb.className = 'ws-layer-label';
+        lb.textContent = l.name;
+        hit.appendChild(lb);
+      }
+
+      (function(layerObj) {
+        hit.addEventListener('click', function(ev) {
+          ev.stopPropagation();
+          if (wsState.multiLayerMode) {
+            var idx = wsState.selectedLayerOrder.indexOf(layerObj.id);
+            if (idx >= 0) wsState.selectedLayerOrder.splice(idx, 1);
+            else wsState.selectedLayerOrder.push(layerObj.id);
+            sendWsAction({ action: 'select_layer', layerIds: wsState.selectedLayerOrder.slice() });
+            showWsToast(wsState.selectedLayerOrder.length + ' layer(s) selected');
+          } else {
+            wsState.selectedLayerOrder = [layerObj.id];
+            sendWsAction({ action: 'select_layer', layerId: layerObj.id, mode: 'single' });
+            showWsToast('Selected: ' + layerObj.name);
+          }
+          renderWsSheet();
+          renderWsBatchBar();
+          haptic(10);
+        });
+      })(l);
+
+      wsLayerOverlayEl.appendChild(hit);
+    }
+    renderWsBatchBar();
+  }
+
+  // Touch Hold-to-Drag Engine (Image -> Sheet Box, Layout -> Sheet, PSD -> Convert Confirm!)
+  var wsDrag = null;
+  var wsLastPhotoTap = { id: '', time: 0 };
+  window.addEventListener('touchmove', function(ev) {
+    if (wsDrag && ev.cancelable) ev.preventDefault();
+  }, { passive: false });
+
+  function clearWsDropHighlights() {
+    wsStageWrapEl.classList.remove('drop-sheet');
+    var prev = wsLayerOverlayEl.querySelectorAll('.drop-hover');
+    for (var i = 0; i < prev.length; i++) prev[i].classList.remove('drop-hover');
+  }
+
+  function findDropTargetAt(clientX, clientY) {
+    wsDragGhostEl.style.display = 'none';
+    var el = document.elementFromPoint(clientX, clientY);
+    wsDragGhostEl.style.display = 'block';
+    if (!el) return { overSheet: false, layerId: null };
+    var hitEl = el.closest ? el.closest('.ws-layer-hit') : null;
+    if (hitEl && wsLayerOverlayEl.contains(hitEl)) {
+      return { overSheet: true, layerId: hitEl.getAttribute('data-layer-id'), hitEl: hitEl };
+    }
+    if (wsStageWrapEl.contains(el)) {
+      return { overSheet: true, layerId: null, hitEl: null };
+    }
+    return { overSheet: false, layerId: null, hitEl: null };
+  }
+
+  function bindTouchDrag(card, itemType, itemObj, onShortTap) {
+    var holdTimer = null;
+    var startX = 0, startY = 0, activeDrag = false, movedTooFar = false;
+
+    function cleanup() {
+      if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    }
+
+    function onMove(ev) {
+      var dx = ev.clientX - startX;
+      var dy = ev.clientY - startY;
+      if (!activeDrag) {
+        if (Math.hypot(dx, dy) > 10) {
+          movedTooFar = true;
+          if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+        }
+        return;
+      }
+      ev.preventDefault();
+      wsDragGhostEl.style.left = ev.clientX + 'px';
+      wsDragGhostEl.style.top = ev.clientY + 'px';
+      clearWsDropHighlights();
+      var tgt = findDropTargetAt(ev.clientX, ev.clientY);
+      if (tgt.overSheet) {
+        if (itemType === 'image' && tgt.hitEl) {
+          tgt.hitEl.classList.add('drop-hover');
+        } else {
+          wsStageWrapEl.classList.add('drop-sheet');
+        }
+      }
+    }
+
+    function onUp(ev) {
+      var wasDrag = activeDrag;
+      var wasMove = movedTooFar;
+      cleanup();
+      if (wasDrag) {
+        clearWsDropHighlights();
+        var tgt = findDropTargetAt(ev.clientX, ev.clientY);
+        wsDragGhostEl.style.display = 'none';
+        wsDrag = null;
+        if (tgt.overSheet) {
+          if (itemType === 'image') {
+            var targetId = tgt.layerId;
+            if (!targetId && wsState.selectedLayerOrder.length > 0) {
+              targetId = wsState.selectedLayerOrder[0];
+            }
+            if (targetId) {
+              sendWsAction({ action: 'clip_photo_to_layer', photoId: itemObj.id, layerId: targetId });
+              itemObj.isUsed = true;
+              renderWsDock();
+              showWsToast('Clipped ' + itemObj.name);
+              haptic(22);
+            } else {
+              sendWsAction({ action: 'dblclick_photo', photoId: itemObj.id });
+              itemObj.isUsed = true;
+              renderWsDock();
+              showWsToast('Placed ' + itemObj.name);
+              haptic(18);
+            }
+          } else if (itemType === 'layout') {
+            sendWsAction({ action: 'apply_layout', layoutId: itemObj.id });
+            showWsToast('Applied layout: ' + itemObj.name);
+            haptic(22);
+          } else if (itemType === 'psd') {
+            sendWsAction({ action: 'drop_psd_on_sheet', psdId: itemObj.id });
+            showWsToast('Confirm "Convert PSD to layers?" on PC');
+            haptic(24);
+          }
+        }
+        return;
+      }
+      if (!wasMove && onShortTap) {
+        onShortTap();
+      }
+    }
+
+    function onCancel() {
+      cleanup();
+      if (activeDrag) {
+        activeDrag = false;
+        clearWsDropHighlights();
+        wsDragGhostEl.style.display = 'none';
+        wsDrag = null;
+      }
+    }
+
+    card.addEventListener('pointerdown', function(ev) {
+      if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      activeDrag = false;
+      movedTooFar = false;
+      holdTimer = setTimeout(function() {
+        if (movedTooFar) return;
+        activeDrag = true;
+        wsDrag = { type: itemType, item: itemObj };
+        wsDragGhostImgEl.src = itemObj.thumbUrl || '';
+        wsDragGhostEl.style.left = startX + 'px';
+        wsDragGhostEl.style.top = startY + 'px';
+        wsDragGhostEl.style.display = 'block';
+        haptic(20);
+        showWsToast(itemType === 'image' ? 'Drop onto a sheet box!' : 'Drop onto active sheet!');
+      }, 210);
+      window.addEventListener('pointermove', onMove, { passive: false });
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    });
+  }
+
+  function renderWsDock() {
+    renderWsSubTabCounts();
+    renderWsBatchBar();
+    wsGridContentEl.innerHTML = '';
+
+    if (wsState.activeSubTab === 'images') {
+      var list = wsState.images.filter(function(im) {
+        if (wsState.filter === 'used') return im.isUsed;
+        if (wsState.filter === 'unused') return !im.isUsed;
+        return true;
+      });
+      if (list.length === 0) {
+        wsGridContentEl.innerHTML = '<div class="ws-empty">' + (wsState.images.length === 0 ? 'No photos loaded on PC Studio yet.' : 'No photos match this filter.') + '</div>';
+        return;
+      }
+      var selOrderMap = {};
+      for (var s = 0; s < wsState.selectedPhotoOrder.length; s++) {
+        selOrderMap[wsState.selectedPhotoOrder[s]] = s + 1;
+      }
+      var grid = document.createElement('div');
+      grid.className = 'ws-img-grid';
+      for (var i = 0; i < list.length; i++) {
+        (function(im) {
+          var card = document.createElement('div');
+          var ord = selOrderMap[im.id] || 0;
+          var cls = 'ws-photo-card';
+          if (im.border === 'yellow') cls += ' border-yellow';
+          else if (im.border === 'red') cls += ' border-red';
+          if (im.isUsed) cls += ' used';
+          if (ord > 0) cls += ' selected';
+          card.className = cls;
+
+          var img = document.createElement('img');
+          img.className = 'ws-photo-thumb';
+          img.loading = 'lazy';
+          img.decoding = 'async';
+          img.src = im.thumbUrl;
+          img.alt = im.name;
+          card.appendChild(img);
+
+          if (ord > 0) {
+            var sn = document.createElement('span');
+            sn.className = 'ws-sel-num';
+            sn.textContent = String(ord);
+            card.appendChild(sn);
+          }
+          if (im.isUsed) {
+            var ut = document.createElement('span');
+            ut.className = 'ws-used-tag';
+            ut.textContent = 'USED';
+            card.appendChild(ut);
+          }
+          var nm = document.createElement('div');
+          nm.className = 'ws-photo-name';
+          nm.textContent = im.name;
+          card.appendChild(nm);
+
+          bindTouchDrag(card, 'image', im, function() {
+            var now = Date.now();
+            if (wsLastPhotoTap.id === im.id && now - wsLastPhotoTap.time < 340) {
+              // Double-tap -> immediate clip + auto-advance to next empty box!
+              wsLastPhotoTap = { id: '', time: 0 };
+              sendWsAction({ action: 'dblclick_photo', photoId: im.id });
+              im.isUsed = true;
+              showWsToast('Clipped ' + im.name + ' (Used)');
+              haptic(18);
+              renderWsDock();
+              return;
+            }
+            wsLastPhotoTap = { id: im.id, time: now };
+            if (wsState.multiPhotoMode) {
+              var idx = wsState.selectedPhotoOrder.indexOf(im.id);
+              if (idx >= 0) wsState.selectedPhotoOrder.splice(idx, 1);
+              else wsState.selectedPhotoOrder.push(im.id);
+              renderWsDock();
+              haptic(8);
+            } else {
+              wsState.selectedPhotoOrder = [im.id];
+              renderWsDock();
+              haptic(6);
+            }
+          });
+
+          grid.appendChild(card);
+        })(list[i]);
+      }
+      wsGridContentEl.appendChild(grid);
+      return;
+    }
+
+    if (wsState.activeSubTab === 'layouts') {
+      if (wsState.layouts.length === 0) {
+        wsGridContentEl.innerHTML = '<div class="ws-empty">No Layouts loaded on PC Studio yet.</div>';
+        return;
+      }
+      var selCL = getSelectedPhotoOrientCounts();
+      var shownLayouts = wsState.layouts;
+      if (wsState.tplFilterMode === 'match') {
+        if (selCL.total === 0) {
+          wsGridContentEl.innerHTML = '<div class="ws-empty">Select images to filter matching Layouts<br/><button type="button" id="btnWsShowAllLay" class="ws-act-btn" style="margin-top:8px;">Show All (' + wsState.layouts.length + ')</button></div>';
+          var bAL = document.getElementById('btnWsShowAllLay');
+          if (bAL) bAL.addEventListener('click', function() { wsState.tplFilterMode = 'all'; renderWsDock(); });
+          return;
+        }
+        shownLayouts = wsState.layouts.filter(function(lo) {
+          return (lo.portraitCount || 0) === selCL.portrait && (lo.landscapeCount || 0) === selCL.landscape;
+        });
+        if (shownLayouts.length === 0) {
+          wsGridContentEl.innerHTML = '<div class="ws-empty">No Layout matches ' + selCL.portrait + 'P · ' + selCL.landscape + 'L<br/><button type="button" id="btnWsShowAllLay" class="ws-act-btn" style="margin-top:8px;">Show All (' + wsState.layouts.length + ')</button></div>';
+          var bAL2 = document.getElementById('btnWsShowAllLay');
+          if (bAL2) bAL2.addEventListener('click', function() { wsState.tplFilterMode = 'all'; renderWsDock(); });
+          return;
+        }
+      }
+      var lGrid = document.createElement('div');
+      lGrid.className = 'ws-tpl-grid';
+      for (var li = 0; li < shownLayouts.length; li++) {
+        (function(lo) {
+          var card = document.createElement('div');
+          card.className = 'ws-tpl-card';
+          card.innerHTML = '<img class="ws-tpl-thumb" loading="lazy" decoding="async" src="' + escapeHtml(lo.thumbUrl) + '" alt="" />' +
+            '<div class="ws-tpl-meta"><span class="ws-tpl-name">' + escapeHtml(lo.name) + '</span>' +
+            '<span class="ws-tpl-slots">' + (lo.portraitCount || 0) + 'P·' + (lo.landscapeCount || 0) + 'L</span></div>';
+          bindTouchDrag(card, 'layout', lo, function() {
+            sendWsAction({ action: 'apply_layout', layoutId: lo.id });
+            showWsToast('Applied layout: ' + lo.name);
+            haptic(14);
+          });
+          lGrid.appendChild(card);
+        })(shownLayouts[li]);
+      }
+      wsGridContentEl.appendChild(lGrid);
+      return;
+    }
+
+    if (wsState.activeSubTab === 'psds') {
+      if (wsState.psds.length === 0) {
+        wsGridContentEl.innerHTML = '<div class="ws-empty">No PSD Templates loaded on PC Studio yet.</div>';
+        return;
+      }
+      var selCP = getSelectedPhotoOrientCounts();
+      var shownPsds = wsState.psds;
+      if (wsState.tplFilterMode === 'match') {
+        if (selCP.total === 0) {
+          wsGridContentEl.innerHTML = '<div class="ws-empty">Select images to filter matching PSDs<br/><button type="button" id="btnWsShowAllPsd" class="ws-act-btn" style="margin-top:8px;">Show All (' + wsState.psds.length + ')</button></div>';
+          var bAP = document.getElementById('btnWsShowAllPsd');
+          if (bAP) bAP.addEventListener('click', function() { wsState.tplFilterMode = 'all'; renderWsDock(); });
+          return;
+        }
+        shownPsds = wsState.psds.filter(function(ps) {
+          return (ps.portraitCount || 0) === selCP.portrait && (ps.landscapeCount || 0) === selCP.landscape;
+        });
+        if (shownPsds.length === 0) {
+          wsGridContentEl.innerHTML = '<div class="ws-empty">No PSD matches ' + selCP.portrait + 'P · ' + selCP.landscape + 'L<br/><button type="button" id="btnWsShowAllPsd" class="ws-act-btn" style="margin-top:8px;">Show All (' + wsState.psds.length + ')</button></div>';
+          var bAP2 = document.getElementById('btnWsShowAllPsd');
+          if (bAP2) bAP2.addEventListener('click', function() { wsState.tplFilterMode = 'all'; renderWsDock(); });
+          return;
+        }
+      }
+      var pGrid = document.createElement('div');
+      pGrid.className = 'ws-tpl-grid';
+      for (var pi = 0; pi < shownPsds.length; pi++) {
+        (function(ps) {
+          var card = document.createElement('div');
+          card.className = 'ws-tpl-card';
+          card.innerHTML = '<img class="ws-tpl-thumb" loading="lazy" decoding="async" src="' + escapeHtml(ps.thumbUrl) + '" alt="" />' +
+            '<div class="ws-tpl-meta"><span class="ws-tpl-name">' + escapeHtml(ps.name) + '</span>' +
+            '<span class="ws-tpl-slots">' + (ps.portraitCount || 0) + 'P·' + (ps.landscapeCount || 0) + 'L</span></div>';
+          bindTouchDrag(card, 'psd', ps, function() {
+            sendWsAction({ action: 'open_psd', psdId: ps.id });
+            showWsToast('Opening Untitled from ' + ps.name);
+            haptic(16);
+          });
+          pGrid.appendChild(card);
+        })(shownPsds[pi]);
+      }
+      wsGridContentEl.appendChild(pGrid);
+    }
+  }
+
+  function fetchWsItems(forceRender) {
+    fetch('/api/controller/items').then(function(r) { return r.json(); }).then(function(data) {
+      if (!data || !data.ok) return;
+      wsItemsLoaded = true;
+      wsState.sheet = data.sheet || wsState.sheet;
+      wsState.images = Array.isArray(data.images) ? data.images : [];
+      wsState.layouts = Array.isArray(data.layouts) ? data.layouts : [];
+      wsState.psds = Array.isArray(data.psds) ? data.psds : [];
+      wsState.listVersion = data.listVersion || 0;
+      if (data.previewUrl) updateWsPreview(data.previewUrl);
+
+      if (Array.isArray(data.selectedLayerIds)) {
+        wsState.selectedLayerOrder = data.selectedLayerIds.slice();
+      }
+      // Keep local photo selection order valid against current image list
+      var validSet = {};
+      for (var i = 0; i < wsState.images.length; i++) validSet[wsState.images[i].id] = true;
+      wsState.selectedPhotoOrder = wsState.selectedPhotoOrder.filter(function(id) { return validSet[id]; });
+
+      if (forceRender || document.getElementById('panel-workspace').classList.contains('active')) {
+        renderWsSheet();
+        renderWsDock();
+      }
+    }).catch(function(){});
+  }
+
+  function handleWsItemsSync(msg) {
+    if (msg.sheet) wsState.sheet = msg.sheet;
+    if (Array.isArray(msg.selectedLayerIds)) {
+      wsState.selectedLayerOrder = msg.selectedLayerIds.slice();
+    }
+    if (msg.previewUrl) updateWsPreview(msg.previewUrl);
+    if (msg.listDirty || msg.listVersion !== wsState.listVersion) {
+      if (document.getElementById('panel-workspace').classList.contains('active') || wsItemsLoaded) {
+        fetchWsItems(false);
+      }
+      return;
+    }
+    if (document.getElementById('panel-workspace').classList.contains('active')) {
+      renderWsSheet();
+      renderWsBatchBar();
+    }
+  }
+
+  // Workspace UI controls
+  btnWsMultiLayer.addEventListener('click', function() {
+    wsState.multiLayerMode = !wsState.multiLayerMode;
+    renderWsBatchBar();
+    showWsToast(wsState.multiLayerMode ? 'Multi-Select layers ON (1, 2, 3...)' : 'Single layer select');
+    haptic(10);
+  });
+  btnWsClearLayers.addEventListener('click', function() {
+    wsState.selectedLayerOrder = [];
+    sendWsAction({ action: 'select_layer', layerIds: [] });
+    renderWsSheet();
+    renderWsBatchBar();
+    haptic(8);
+  });
+  btnWsRefresh.addEventListener('click', function() {
+    sendWsAction({ action: 'refresh_workspace' });
+    setTimeout(function() { fetchWsItems(true); }, 180);
+    showWsToast('Syncing from PC...');
+    haptic(10);
+  });
+  btnWsMultiPhoto.addEventListener('click', function() {
+    wsState.multiPhotoMode = !wsState.multiPhotoMode;
+    if (!wsState.multiPhotoMode && wsState.selectedPhotoOrder.length > 1) {
+      wsState.selectedPhotoOrder = wsState.selectedPhotoOrder.slice(-1);
+    }
+    renderWsDock();
+    showWsToast(wsState.multiPhotoMode ? 'Pick N images in order (1, 2, 3...)' : 'Single photo pick');
+    haptic(10);
+  });
+  btnWsBatchClip.addEventListener('click', function() {
+    var pIds = wsState.selectedPhotoOrder.slice();
+    var lIds = wsState.selectedLayerOrder.slice();
+    if (pIds.length === 0 || pIds.length !== lIds.length) {
+      showWsToast('Select equal images & layers to batch clip');
+      return;
+    }
+    sendWsAction({ action: 'batch_clip', photoIds: pIds, layerIds: lIds });
+    var map = {};
+    for (var i = 0; i < pIds.length; i++) map[pIds[i]] = true;
+    for (var j = 0; j < wsState.images.length; j++) {
+      if (map[wsState.images[j].id]) wsState.images[j].isUsed = true;
+    }
+    wsState.selectedPhotoOrder = [];
+    renderWsDock();
+    showWsToast('Clipped ' + pIds.length + ' → ' + lIds.length + ' layers!');
+    haptic(24);
+  });
+  btnWsMarkUsed.addEventListener('click', function() {
+    if (wsState.selectedPhotoOrder.length === 0) return;
+    var pIds = wsState.selectedPhotoOrder.slice();
+    sendWsAction({ action: 'mark_photos_used', photoIds: pIds, used: true });
+    var m = {};
+    for (var i = 0; i < pIds.length; i++) m[pIds[i]] = true;
+    for (var j = 0; j < wsState.images.length; j++) if (m[wsState.images[j].id]) wsState.images[j].isUsed = true;
+    wsState.selectedPhotoOrder = [];
+    renderWsDock();
+    showWsToast('Moved ' + pIds.length + ' to Used');
+    haptic(14);
+  });
+  btnWsMarkUnused.addEventListener('click', function() {
+    if (wsState.selectedPhotoOrder.length === 0) return;
+    var pIds = wsState.selectedPhotoOrder.slice();
+    sendWsAction({ action: 'mark_photos_used', photoIds: pIds, used: false });
+    var m = {};
+    for (var i = 0; i < pIds.length; i++) m[pIds[i]] = true;
+    for (var j = 0; j < wsState.images.length; j++) if (m[wsState.images[j].id]) wsState.images[j].isUsed = false;
+    wsState.selectedPhotoOrder = [];
+    renderWsDock();
+    showWsToast('Moved ' + pIds.length + ' to Not Used');
+    haptic(14);
+  });
+
+  var wsSubTabBtns = document.querySelectorAll('.ws-subtab[data-wstab]');
+  for (var wt = 0; wt < wsSubTabBtns.length; wt++) {
+    wsSubTabBtns[wt].addEventListener('click', function() {
+      wsState.activeSubTab = this.getAttribute('data-wstab');
+      renderWsDock();
+      haptic(8);
+    });
+  }
+  var wsFilterBtns = document.querySelectorAll('.ws-fbtn[data-wsfilter]');
+  for (var wf = 0; wf < wsFilterBtns.length; wf++) {
+    wsFilterBtns[wf].addEventListener('click', function() {
+      wsState.filter = this.getAttribute('data-wsfilter');
+      renderWsDock();
+      haptic(6);
+    });
+  }
+  var wsTplFilterBtns = document.querySelectorAll('.ws-fbtn[data-wstplfilter]');
+  for (var wtf = 0; wtf < wsTplFilterBtns.length; wtf++) {
+    wsTplFilterBtns[wtf].addEventListener('click', function() {
+      wsState.tplFilterMode = this.getAttribute('data-wstplfilter');
+      renderWsDock();
+      haptic(6);
+    });
+  }
+  btnWsFillSheet.addEventListener('click', function() {
+    var boxC = getActiveBoxCounts();
+    var selC = getSelectedPhotoOrientCounts();
+    if (boxC.total === 0) {
+      showWsToast('No clip boxes on active sheet');
+      return;
+    }
+    if (selC.total !== boxC.total || selC.portrait !== boxC.portrait || selC.landscape !== boxC.landscape) {
+      showWsToast('Need ' + boxC.portrait + ' Portrait & ' + boxC.landscape + ' Landscape to Fill');
+      haptic(16);
+      return;
+    }
+    var pIds = wsState.selectedPhotoOrder.slice();
+    sendWsAction({ action: 'fill_sheet', photoIds: pIds });
+    showWsToast('Filling ' + boxC.total + ' boxes (' + boxC.portrait + 'P · ' + boxC.landscape + 'L)...');
+    haptic(22);
+  });
 
   renderDpi();
   renderMode();

@@ -200,7 +200,7 @@ export async function upgradeTemplateThumbnail(
         if (!file) return undefined;
         buffer = await file.arrayBuffer();
       }
-      const url = await generatePsdCompositeThumbnailFromBuffer(buffer, 480);
+      const url = await generatePsdCompositeThumbnailFromBuffer(buffer, 280);
       if (url) compositeThumbnailCache.set(item.id, url);
       return url;
     } catch {
@@ -3396,7 +3396,14 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
       },
     };
 
-    return writePsd(outPsd, { generateThumbnail: false, invalidateTextLayers: false });
+    const outBuf = writePsd(outPsd, { generateThumbnail: false, invalidateTextLayers: false });
+    scaledComp.width = 0;
+    scaledComp.height = 0;
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
+    compositeCanvas.width = 0;
+    compositeCanvas.height = 0;
+    return outBuf;
   }
 
   // STANDARD PATH: Blank / user-created PSD
@@ -3834,7 +3841,12 @@ export async function buildSheetPsdBuffer(sheet: AlbumSheet): Promise<ArrayBuffe
     children: finalPsdChildren,
   };
 
-  return writePsd(psd, { generateThumbnail: false, invalidateTextLayers: false });
+  const outBuf = writePsd(psd, { generateThumbnail: false, invalidateTextLayers: false });
+  compositeCanvas.width = 0;
+  compositeCanvas.height = 0;
+  thumbCanvas.width = 0;
+  thumbCanvas.height = 0;
+  return outBuf;
 }
 
 export async function exportSheetToPsd(sheet: AlbumSheet, customBaseName?: string): Promise<void> {

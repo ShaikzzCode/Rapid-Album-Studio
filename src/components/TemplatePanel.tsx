@@ -241,6 +241,10 @@ const TemplatePanelInner: React.FC<TemplatePanelProps> = ({
     <button
       key={item.id}
       onClick={onClick}
+      style={{
+        contentVisibility: 'auto',
+        containIntrinsicSize: aspectClass === 'aspect-[3/2]' ? '115px' : '105px',
+      }}
       className={`group w-full text-left rounded border transition-all overflow-hidden bg-[#121215] hover:border-[#E5A93C]/70 ${
         isActive ? 'border-[#E5A93C] ring-1 ring-[#E5A93C]/40' : 'border-white/10'
       }`}

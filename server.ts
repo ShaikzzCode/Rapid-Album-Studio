@@ -1091,6 +1091,123 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
   };
   let loadedLayoutsSummary: Array<{ id: string; name: string; count?: number }> = [];
   let latestPreviewJpeg = '';
+  let previewVersion = 0;
+
+  interface ControllerWorkspaceLayer {
+    id: string;
+    name: string;
+    type: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    rotation?: number;
+    isClipBox?: boolean;
+    isShapeLayer?: boolean;
+    hasPhoto?: boolean;
+    selected?: boolean;
+    selectOrder?: number;
+  }
+  interface ControllerWorkspaceImage {
+    id: string;
+    name: string;
+    width: number;
+    height: number;
+    orientation: 'portrait' | 'landscape' | 'square';
+    border: 'yellow' | 'red' | 'normal';
+    isUsed: boolean;
+    isSelected: boolean;
+    serverDir?: string;
+  }
+  interface ControllerWorkspaceTpl {
+    id: string;
+    name: string;
+    totalSlots: number;
+    portraitCount: number;
+    landscapeCount: number;
+  }
+  let controllerWorkspace: {
+    version: number;
+    listVersion: number;
+    sheet: {
+      id: string;
+      title: string;
+      workWidth: number;
+      workHeight: number;
+      layers: ControllerWorkspaceLayer[];
+      boxCounts?: { total: number; portrait: number; landscape: number };
+    };
+    images: ControllerWorkspaceImage[];
+    layouts: ControllerWorkspaceTpl[];
+    psds: ControllerWorkspaceTpl[];
+    selectedLayerIds: string[];
+    selectedPhotoIds: string[];
+  } = {
+    version: 0,
+    listVersion: 0,
+    sheet: {
+      id: '',
+      title: 'No Active Sheet',
+      workWidth: 36,
+      workHeight: 12,
+      layers: [],
+      boxCounts: { total: 0, portrait: 0, landscape: 0 },
+    },
+    images: [],
+    layouts: [],
+    psds: [],
+    selectedLayerIds: [],
+    selectedPhotoIds: [],
+  };
+
+  // In-memory LRU cache for 160px q=0.65 JPEG thumbnails (zero disk bloat, instant scroll)
+  const MAX_THUMB_CACHE = 800;
+  const thumbCache = new Map<string, { buf: Buffer; ts: number }>();
+  const pendingThumbReqs = new Map<
+    string,
+    {
+      promise: Promise<Buffer | null>;
+      resolve: (buf: Buffer | null) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+
+  const setThumbCache = (key: string, buf: Buffer) => {
+    if (thumbCache.has(key)) thumbCache.delete(key);
+    thumbCache.set(key, { buf, ts: Date.now() });
+    if (thumbCache.size > MAX_THUMB_CACHE) {
+      const oldestKey = thumbCache.keys().next().value;
+      if (oldestKey) thumbCache.delete(oldestKey);
+    }
+    const pending = pendingThumbReqs.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingThumbReqs.delete(key);
+      pending.resolve(buf);
+    }
+  };
+
+  const storeThumbDataUrl = (key: string, dataUrl: string): boolean => {
+    const prefix = 'data:image/jpeg;base64,';
+    if (!key || !dataUrl.startsWith(prefix)) return false;
+    const b64 = dataUrl.slice(prefix.length);
+    if (b64.length === 0 || b64.length > 360000) return false;
+    try {
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length < 20 || buf.length > 260000) return false;
+      setThumbCache(key, buf);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const resolvePlaceholderSvg = (label: string, accent = '#3f3f46'): string => {
+    const safe = String(label || 'Item')
+      .replace(/[<>&"']/g, '')
+      .slice(0, 18);
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="110" viewBox="0 0 160 110"><rect width="160" height="110" fill="#18181f"/><rect x="4" y="4" width="152" height="102" rx="6" fill="none" stroke="${accent}" stroke-width="2" stroke-dasharray="4 3"/><text x="80" y="59" text-anchor="middle" fill="#71717a" font-family="sans-serif" font-size="11" font-weight="600">${safe}</text></svg>`;
+  };
 
   // Coalesced mouse move accumulator (prevents stale packet queue & PC lag!)
   let pendingMoveDx = 0;
@@ -1159,6 +1276,24 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     broadcastToSet(studioSockets, payload);
   };
 
+  const relayWorkspaceActionToStudio = (msg: Record<string, unknown>) => {
+    const payload = JSON.stringify({
+      t: 'ws_action',
+      action: String(msg.action || ''),
+      layerId: typeof msg.layerId === 'string' ? msg.layerId : undefined,
+      layerIds: Array.isArray(msg.layerIds) ? msg.layerIds.map(String) : undefined,
+      mode: typeof msg.mode === 'string' ? msg.mode : undefined,
+      photoId: typeof msg.photoId === 'string' ? msg.photoId : undefined,
+      photoIds: Array.isArray(msg.photoIds) ? msg.photoIds.map(String) : undefined,
+      used: typeof msg.used === 'boolean' ? msg.used : undefined,
+      layoutId: typeof msg.layoutId === 'string' ? msg.layoutId : undefined,
+      psdId: typeof msg.psdId === 'string' ? msg.psdId : undefined,
+      ts: Date.now(),
+    });
+    console.log('[Workspace Action → Studio]', msg.action, msg.photoId || msg.layoutId || msg.psdId || '');
+    broadcastToSet(studioSockets, payload);
+  };
+
   const relayVoiceToStudio = (msg: Record<string, unknown>) => {
     const payload = JSON.stringify({
       t: 'voice',
@@ -1186,6 +1321,10 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     }
     if (type === 'voice') {
       relayVoiceToStudio(msg);
+      return { broadcast: false };
+    }
+    if (type === 'ws_action') {
+      relayWorkspaceActionToStudio(msg);
       return { broadcast: false };
     }
     if (type !== 'ping') {
@@ -1451,17 +1590,310 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
     res.json({ ok: true, delivered: studioSockets.size });
   });
 
+  app.post('/api/controller/action', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    relayWorkspaceActionToStudio(body);
+    res.json({ ok: true, delivered: studioSockets.size });
+  });
+
+  // Lightweight Workspace Sync (PC Studio -> Server -> Phone /controller)
+  app.post('/api/controller/items', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    if (body.clearThumbs === true) {
+      thumbCache.clear();
+    }
+    let listDirty = false;
+
+    if (body.sheet && typeof body.sheet === 'object') {
+      const sh = body.sheet as Record<string, unknown>;
+      const rawLayers = Array.isArray(sh.layers) ? sh.layers : [];
+      const layers: ControllerWorkspaceLayer[] = rawLayers.slice(0, 300).map((item) => {
+        const l = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        return {
+          id: String(l.id || ''),
+          name: String(l.name || 'Layer').slice(0, 80),
+          type: String(l.type || 'image'),
+          x: Math.max(-0.5, Math.min(1.5, Number(l.x) || 0)),
+          y: Math.max(-0.5, Math.min(1.5, Number(l.y) || 0)),
+          w: Math.max(0.005, Math.min(2.0, Number(l.w) || 0.05)),
+          h: Math.max(0.005, Math.min(2.0, Number(l.h) || 0.05)),
+          rotation: typeof l.rotation === 'number' ? l.rotation : 0,
+          isClipBox: Boolean(l.isClipBox),
+          isShapeLayer: Boolean(l.isShapeLayer),
+          hasPhoto: Boolean(l.hasPhoto),
+          selected: Boolean(l.selected),
+          selectOrder: typeof l.selectOrder === 'number' ? l.selectOrder : undefined,
+        };
+      }).filter((l) => l.id);
+
+      const rawBoxCounts =
+        sh.boxCounts && typeof sh.boxCounts === 'object'
+          ? (sh.boxCounts as Record<string, unknown>)
+          : null;
+      const boxCounts = rawBoxCounts
+        ? {
+            total: Math.max(0, Number(rawBoxCounts.total) || 0),
+            portrait: Math.max(0, Number(rawBoxCounts.portrait) || 0),
+            landscape: Math.max(0, Number(rawBoxCounts.landscape) || 0),
+          }
+        : undefined;
+
+      controllerWorkspace.sheet = {
+        id: String(sh.id || ''),
+        title: String(sh.title || 'Sheet').slice(0, 80),
+        workWidth: Math.max(1, Number(sh.workWidth) || 36),
+        workHeight: Math.max(1, Number(sh.workHeight) || 12),
+        layers,
+        ...(boxCounts ? { boxCounts } : {}),
+      };
+    }
+
+    if (Array.isArray(body.images)) {
+      listDirty = true;
+      controllerWorkspace.images = body.images.slice(0, 2000).map((item) => {
+        const im = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        const orient: 'portrait' | 'landscape' | 'square' =
+          im.orientation === 'portrait' || im.orientation === 'square' ? im.orientation : 'landscape';
+        const border: 'yellow' | 'red' | 'normal' =
+          im.border === 'red' || im.border === 'yellow' ? im.border : 'normal';
+        return {
+          id: String(im.id || ''),
+          name: String(im.name || '').slice(0, 120),
+          width: Number(im.width) || 0,
+          height: Number(im.height) || 0,
+          orientation: orient,
+          border,
+          isUsed: Boolean(im.isUsed),
+          isSelected: Boolean(im.isSelected),
+          serverDir: typeof im.serverDir === 'string' ? im.serverDir : undefined,
+        };
+      }).filter((im) => im.id);
+    }
+
+    if (Array.isArray(body.layouts)) {
+      listDirty = true;
+      controllerWorkspace.layouts = body.layouts.slice(0, 400).map((item) => {
+        const lo = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        return {
+          id: String(lo.id || ''),
+          name: String(lo.name || '').slice(0, 100),
+          totalSlots: Number(lo.totalSlots) || 0,
+          portraitCount: Number(lo.portraitCount) || 0,
+          landscapeCount: Number(lo.landscapeCount) || 0,
+        };
+      }).filter((lo) => lo.id);
+    }
+
+    if (Array.isArray(body.psds)) {
+      listDirty = true;
+      controllerWorkspace.psds = body.psds.slice(0, 400).map((item) => {
+        const ps = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+        return {
+          id: String(ps.id || ''),
+          name: String(ps.name || '').slice(0, 100),
+          totalSlots: Number(ps.totalSlots) || 0,
+          portraitCount: Number(ps.portraitCount) || 0,
+          landscapeCount: Number(ps.landscapeCount) || 0,
+        };
+      }).filter((ps) => ps.id);
+    }
+
+    if (Array.isArray(body.selectedLayerIds)) {
+      controllerWorkspace.selectedLayerIds = body.selectedLayerIds.map(String);
+    }
+    if (Array.isArray(body.selectedPhotoIds)) {
+      controllerWorkspace.selectedPhotoIds = body.selectedPhotoIds.map(String);
+    }
+
+    controllerWorkspace.version += 1;
+    if (listDirty) controllerWorkspace.listVersion += 1;
+
+    broadcastToSet(
+      controllerSockets,
+      JSON.stringify({
+        t: 'ws_items_sync',
+        version: controllerWorkspace.version,
+        listVersion: controllerWorkspace.listVersion,
+        listDirty,
+        sheet: controllerWorkspace.sheet,
+        selectedLayerIds: controllerWorkspace.selectedLayerIds,
+        selectedPhotoIds: controllerWorkspace.selectedPhotoIds,
+        previewUrl: previewVersion > 0 ? `/api/controller/preview.jpg?v=${previewVersion}` : null,
+      })
+    );
+
+    res.json({ ok: true, version: controllerWorkspace.version, listVersion: controllerWorkspace.listVersion });
+  });
+
+  app.get('/api/controller/items', (_req: Request, res: Response) => {
+    const images = controllerWorkspace.images.map((im) => ({
+      id: im.id,
+      name: im.name,
+      width: im.width,
+      height: im.height,
+      orientation: im.orientation,
+      border: im.border,
+      isUsed: im.isUsed,
+      isSelected: im.isSelected,
+      thumbUrl: `/api/controller/thumb?type=image&id=${encodeURIComponent(im.id)}`,
+    }));
+    const layouts = controllerWorkspace.layouts.map((lo) => ({
+      ...lo,
+      thumbUrl: `/api/controller/thumb?type=layout&id=${encodeURIComponent(lo.id)}`,
+    }));
+    const psds = controllerWorkspace.psds.map((ps) => ({
+      ...ps,
+      thumbUrl: `/api/controller/thumb?type=psd&id=${encodeURIComponent(ps.id)}`,
+    }));
+    let usedCount = 0;
+    for (const im of controllerWorkspace.images) if (im.isUsed) usedCount++;
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      version: controllerWorkspace.version,
+      listVersion: controllerWorkspace.listVersion,
+      studioConnected: studioSockets.size > 0,
+      sheet: controllerWorkspace.sheet,
+      previewUrl: previewVersion > 0 ? `/api/controller/preview.jpg?v=${previewVersion}` : null,
+      selectedLayerIds: controllerWorkspace.selectedLayerIds,
+      selectedPhotoIds: controllerWorkspace.selectedPhotoIds,
+      counts: {
+        totalImages: images.length,
+        used: usedCount,
+        unused: images.length - usedCount,
+        layouts: layouts.length,
+        psds: psds.length,
+      },
+      images,
+      layouts,
+      psds,
+    });
+  });
+
+  // Upload cached 160px JPEG thumbnail from PC Studio
+  app.post('/api/controller/thumb', (req: Request, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const type = String(body.type || '');
+    const id = String(body.id || '');
+    const key = String(body.key || (type && id ? `${type}:${id}` : ''));
+    const jpeg = String(body.jpeg || '');
+    const ok = storeThumbDataUrl(key, jpeg);
+    if (!ok) {
+      // Unblock waiting GET requests with null so phone doesn't hang
+      const pending = pendingThumbReqs.get(key);
+      if (pending) {
+        clearTimeout(pending.timer);
+        pendingThumbReqs.delete(key);
+        pending.resolve(null);
+      }
+    }
+    res.json({ ok });
+  });
+
+  // Serve cached 160px JPEG thumbnail (asks PC Studio lazily on cache miss)
+  app.get('/api/controller/thumb', async (req: Request, res: Response) => {
+    const rawType = String(req.query.type || '');
+    const id = String(req.query.id || '').trim();
+    if (!id || (rawType !== 'image' && rawType !== 'layout' && rawType !== 'psd')) {
+      res.status(400).type('image/svg+xml').send(resolvePlaceholderSvg('Invalid', '#ef4444'));
+      return;
+    }
+    const key = `${rawType}:${id}`;
+    const cached = thumbCache.get(key);
+    if (cached) {
+      cached.ts = Date.now();
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(cached.buf);
+      return;
+    }
+
+    // Ask connected PC Studio to send the tiny 160px q=0.65 JPEG thumbnail on demand
+    let buf: Buffer | null = null;
+    if (studioSockets.size > 0) {
+      let pending = pendingThumbReqs.get(key);
+      if (!pending) {
+        let resolveFn!: (b: Buffer | null) => void;
+        const promise = new Promise<Buffer | null>((resolve) => {
+          resolveFn = resolve;
+        });
+        const timer = setTimeout(() => {
+          pendingThumbReqs.delete(key);
+          resolveFn(null);
+        }, 4500);
+        pending = { promise, resolve: resolveFn, timer };
+        pendingThumbReqs.set(key, pending);
+        broadcastToSet(studioSockets, JSON.stringify({ t: 'thumb_req', key, type: rawType, id }));
+      }
+      buf = await pending.promise;
+    }
+
+    if (buf) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buf);
+      return;
+    }
+
+    // Graceful fallback: disk file for local image folder if studio is offline
+    if (rawType === 'image') {
+      const meta = controllerWorkspace.images.find((im) => im.id === id);
+      if (meta?.serverDir && meta.name) {
+        const resolved = path.resolve(meta.serverDir, meta.name);
+        if (resolved.startsWith(path.resolve(meta.serverDir)) && fs.existsSync(resolved)) {
+          res.setHeader('Cache-Control', 'public, max-age=300');
+          res.sendFile(resolved);
+          return;
+        }
+      }
+    }
+
+    const label = rawType === 'layout' ? 'LAYOUT' : rawType === 'psd' ? 'PSD' : 'PHOTO';
+    const accent = rawType === 'layout' ? '#e5a93c' : rawType === 'psd' ? '#38bdf8' : '#3f3f46';
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('image/svg+xml').send(resolvePlaceholderSvg(label, accent));
+  });
+
   app.post('/api/controller/preview', (req: Request, res: Response) => {
     const jpeg = String(req.body?.jpeg || '');
     if (jpeg.startsWith('data:image/jpeg;base64,') && jpeg.length < 400000) {
       latestPreviewJpeg = jpeg;
-      broadcastToSet(controllerSockets, JSON.stringify({ t: 'preview', jpeg }));
+      previewVersion += 1;
+      broadcastToSet(
+        controllerSockets,
+        JSON.stringify({
+          t: 'preview',
+          previewUrl: `/api/controller/preview.jpg?v=${previewVersion}`,
+          jpeg,
+        })
+      );
     }
-    res.json({ ok: true });
+    res.json({ ok: true, previewVersion });
+  });
+
+  app.get('/api/controller/preview.jpg', (_req: Request, res: Response) => {
+    const prefix = 'data:image/jpeg;base64,';
+    if (!latestPreviewJpeg.startsWith(prefix)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.type('image/svg+xml').send(resolvePlaceholderSvg('No Sheet', '#3f3f46'));
+      return;
+    }
+    try {
+      const buf = Buffer.from(latestPreviewJpeg.slice(prefix.length), 'base64');
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch {
+      res.status(500).end();
+    }
   });
 
   app.get('/api/controller/preview', (_req: Request, res: Response) => {
-    res.json({ jpeg: latestPreviewJpeg || null });
+    res.json({
+      jpeg: latestPreviewJpeg || null,
+      previewUrl: previewVersion > 0 ? `/api/controller/preview.jpg?v=${previewVersion}` : null,
+    });
   });
 
   if (isProd) {
@@ -1548,6 +1980,16 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
           const msg = JSON.parse(String(raw)) as Record<string, unknown>;
           if (msg.t === 'ping' && sock.readyState === WebSocket.OPEN) {
             sock.send(JSON.stringify({ t: 'state', ...buildControllerState() }));
+          } else if (msg.t === 'thumb_data' && typeof msg.key === 'string') {
+            const ok = typeof msg.jpeg === 'string' && storeThumbDataUrl(msg.key, msg.jpeg);
+            if (!ok) {
+              const pending = pendingThumbReqs.get(msg.key);
+              if (pending) {
+                clearTimeout(pending.timer);
+                pendingThumbReqs.delete(msg.key);
+                pending.resolve(null);
+              }
+            }
           }
         } catch {
           // ignore
@@ -1577,8 +2019,26 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output 
           httpsPort: getActiveHttpsPort(),
         })
       );
+      sock.send(
+        JSON.stringify({
+          t: 'ws_items_sync',
+          version: controllerWorkspace.version,
+          listVersion: controllerWorkspace.listVersion,
+          listDirty: true,
+          sheet: controllerWorkspace.sheet,
+          selectedLayerIds: controllerWorkspace.selectedLayerIds,
+          selectedPhotoIds: controllerWorkspace.selectedPhotoIds,
+          previewUrl: previewVersion > 0 ? `/api/controller/preview.jpg?v=${previewVersion}` : null,
+        })
+      );
       if (latestPreviewJpeg) {
-        sock.send(JSON.stringify({ t: 'preview', jpeg: latestPreviewJpeg }));
+        sock.send(
+          JSON.stringify({
+            t: 'preview',
+            previewUrl: previewVersion > 0 ? `/api/controller/preview.jpg?v=${previewVersion}` : null,
+            jpeg: latestPreviewJpeg,
+          })
+        );
       }
     } catch {
       // ignore

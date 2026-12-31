@@ -470,6 +470,12 @@ export default function App() {
   const [manualUsedIds, setManualUsedIds] = useState<Set<string>>(new Set());
   const [manualUnusedIds, setManualUnusedIds] = useState<Set<string>>(new Set());
   const lastClickedPhotoIdRef = useRef<string | null>(null);
+  const lastAppliedLayoutRef = useRef<{
+    docId: string;
+    placement: 'left' | 'right' | 'center';
+    layerIds: string[];
+    photoKey: string;
+  } | null>(null);
   const [clipAsSmartObject, setClipAsSmartObject] = useState(true);
 
   const [templates, setTemplates] = useState<PsdTemplateItem[]>([]);
@@ -2241,7 +2247,13 @@ export default function App() {
           if (d.id !== docId) collectUrls(d);
         }
         for (const l of closing.layers) {
-          for (const u of [l.imageSrc, l.originalShapeSrc, l.bgImageSrc]) {
+          for (const u of [
+            l.imageSrc,
+            l.originalShapeSrc,
+            l.bgImageSrc,
+            l.layerMaskSrc,
+            l.clippedPhoto?.src,
+          ]) {
             if (u && u.startsWith('blob:') && !retainedUrls.has(u)) {
               try {
                 URL.revokeObjectURL(u);
@@ -2251,6 +2263,9 @@ export default function App() {
             }
           }
         }
+      }
+      if (lastAppliedLayoutRef.current?.docId === docId) {
+        lastAppliedLayoutRef.current = null;
       }
       const remaining = prev.filter((d) => d.id !== docId);
       if (remaining.length === 0) {
@@ -5936,7 +5951,7 @@ export default function App() {
 
   // Open PSD template NON-DESTRUCTIVELY into its own Photoshop-style document tab!
   const handleSelectTemplate = useCallback(
-    async (template: PsdTemplateItem) => {
+    async (template: PsdTemplateItem, opts?: { forceUntitled?: boolean }) => {
       try {
         const { layers: rawLayers, guides: psdGuides } = await loadPsdTemplateToLayers(
           template,
@@ -5953,28 +5968,29 @@ export default function App() {
             : { updatedLayers: rawLayers, usedPhotoIds: [] };
 
         const hasSelectedPhotos = placed.length > 0;
+        const openAsUntitled = hasSelectedPhotos || Boolean(opts?.forceUntitled);
         let docTitle = template.name.replace(/\.psd$/i, '');
-        if (hasSelectedPhotos) {
+        if (openAsUntitled) {
           docTitle = `Untitled-${untitledSeqRef.current}`;
           untitledSeqRef.current += 1;
         }
         const newDoc: AlbumSheet = {
           id: `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           title: docTitle,
-          templateId: hasSelectedPhotos ? undefined : template.id,
+          templateId: openAsUntitled ? undefined : template.id,
           spec: sheet.spec,
           layers: updatedLayers,
           guides: psdGuides,
           filePath: undefined,
-          isDirty: hasSelectedPhotos,
+          isDirty: openAsUntitled,
         };
 
-        const existingMatch = hasSelectedPhotos
+        const existingMatch = openAsUntitled
           ? undefined
           : docs.find((d) => d.templateId === template.id);
         setDocs((prev) => {
           if (prev.length === 1 && isUntouchedBlankSheet(prev[0])) return [newDoc];
-          if (!hasSelectedPhotos) {
+          if (!openAsUntitled) {
             const existingIdx = prev.findIndex((d) => d.templateId === template.id);
             if (existingIdx !== -1) {
               return prev;
@@ -5998,6 +6014,8 @@ export default function App() {
         pushToast(
           hasSelectedPhotos
             ? `Created "${docTitle}" · ${placed.length} matching photos clipped (Ctrl+S to Save As)`
+            : openAsUntitled
+            ? `Opened "${docTitle}" from template (Ctrl+S to Save As)`
             : `Opened "${docTitle}" untouched (${psdGuides.length} guides)`,
           'success'
         );
@@ -6433,33 +6451,320 @@ export default function App() {
     [pushToast]
   );
 
-  // Photoshop-style "Convert to Layers" — inserts half-sheet layout onto Left / Right / Center!
+  // Helper: identify fillable clip boxes / shape placeholders on any layer list
+  const isPortraitClipBox = useCallback((l: AlbumLayer): boolean => {
+    return (
+      l.slotOrientation === 'portrait' ||
+      /RAPID_CLIP_BOX_V/i.test(l.name) ||
+      l.height > l.width * 1.04
+    );
+  }, []);
+
+  const getFillableClipBoxes = useCallback((layers: AlbumLayer[]): AlbumLayer[] => {
+    return layers.filter(
+      (l) =>
+        l.visible &&
+        l.type !== 'background' &&
+        !(l.isClippingMask && l.type === 'image') &&
+        (l.type === 'clip_box' || /RAPID_CLIP_BOX/i.test(l.name) || Boolean(l.isShapeLayer))
+    );
+  }, []);
+
+  const computeSheetBoxCounts = useCallback(
+    (layers: AlbumLayer[]): { total: number; portrait: number; landscape: number } => {
+      const boxes = getFillableClipBoxes(layers);
+      let portrait = 0;
+      let landscape = 0;
+      for (const b of boxes) {
+        if (isPortraitClipBox(b)) portrait++;
+        else landscape++;
+      }
+      return { total: boxes.length, portrait, landscape };
+    },
+    [getFillableClipBoxes, isPortraitClipBox]
+  );
+
+  const sheetBoxCounts = useMemo(
+    () => computeSheetBoxCounts(sheet.layers),
+    [computeSheetBoxCounts, sheet.layers]
+  );
+
+  // Pure helper: clip photos into clip boxes / shape placeholders (Aspect-Fill Cover)
+  const clipPhotosIntoLayerList = useCallback(
+    (
+      layers: AlbumLayer[],
+      chosenPhotos: PhotoItem[],
+      asSmartObject: boolean,
+      options?: { strictMatch?: boolean }
+    ): { nextLayers: AlbumLayer[]; clippedPhotoIds: string[] } => {
+      const boxes = getFillableClipBoxes(layers).sort((a, b) => {
+        const rowTol = Math.max(24, Math.min(a.height, b.height) * 0.35);
+        if (Math.abs(a.y - b.y) > rowTol) return a.y - b.y;
+        return a.x - b.x;
+      });
+      if (boxes.length === 0 || chosenPhotos.length === 0) {
+        return { nextLayers: layers, clippedPhotoIds: [] };
+      }
+
+      const pQueue = chosenPhotos.filter((p) => p.height > p.width || Boolean(p.isPortrait));
+      const lQueue = chosenPhotos.filter((p) => !(p.height > p.width || Boolean(p.isPortrait)));
+
+      const boxToPhoto = new Map<string, PhotoItem>();
+      const clippedIds: string[] = [];
+
+      // Pass 1: exact orientation match
+      for (const box of boxes) {
+        const wantPortrait = isPortraitClipBox(box);
+        if (wantPortrait && pQueue.length > 0) {
+          const ph = pQueue.shift()!;
+          boxToPhoto.set(box.id, ph);
+          clippedIds.push(ph.id);
+        } else if (!wantPortrait && lQueue.length > 0) {
+          const ph = lQueue.shift()!;
+          boxToPhoto.set(box.id, ph);
+          clippedIds.push(ph.id);
+        }
+      }
+
+      // Pass 2 (non-strict only, e.g. layout direct-clip): fill remaining boxes with leftover photos
+      if (!options?.strictMatch) {
+        const leftovers = [...pQueue, ...lQueue];
+        for (const box of boxes) {
+          if (boxToPhoto.has(box.id) || leftovers.length === 0) continue;
+          const ph = leftovers.shift()!;
+          boxToPhoto.set(box.id, ph);
+          clippedIds.push(ph.id);
+        }
+      }
+
+      const nextLayers: AlbumLayer[] = [];
+      for (let i = 0; i < layers.length; i++) {
+        const layer = layers[i];
+        const photo = boxToPhoto.get(layer.id);
+        if (!photo) {
+          nextLayers.push(layer);
+          continue;
+        }
+        const pw = Math.max(1, photo.width || 1200);
+        const ph = Math.max(1, photo.height || 800);
+        if (layer.type === 'clip_box') {
+          nextLayers.push({
+            ...layer,
+            clippedPhoto: {
+              photoId: photo.id,
+              photoName: photo.name,
+              src: photo.src,
+              naturalWidth: pw,
+              naturalHeight: ph,
+              scale: 1,
+              panX: 0,
+              panY: 0,
+              flipX: false,
+              flipY: false,
+              isSmartObject: asSmartObject,
+              fitMode: 'cover',
+            },
+          });
+        } else {
+          // Shape / RAPID_CLIP_BOX image placeholder -> insert non-destructive clipping mask above
+          nextLayers.push(layer);
+          const tw = Math.max(1, layer.width);
+          const th = Math.max(1, layer.height);
+          const coverScale = Math.max(tw / pw, th / ph);
+          const fitW = Math.round(pw * coverScale);
+          const fitH = Math.round(ph * coverScale);
+          const fitX = Math.round(layer.x + (tw - fitW) / 2);
+          const fitY = Math.round(layer.y + (th - fitH) / 2);
+          nextLayers.push({
+            id: `img-fill-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
+            name: photo.name,
+            type: 'image',
+            x: fitX,
+            y: fitY,
+            width: fitW,
+            height: fitH,
+            ...DEFAULT_LAYER_STYLE,
+            rotation: layer.rotation || 0,
+            isClippingMask: true,
+            imageSrc: photo.src,
+            sourcePhotoId: photo.id,
+            naturalWidth: pw,
+            naturalHeight: ph,
+            isSmartObject: asSmartObject,
+            imageCrop: { scale: 1, panX: 0, panY: 0, fitMode: 'cover' },
+            ...(layer.psdGroupPath ? { psdGroupPath: [...layer.psdGroupPath] } : {}),
+          });
+        }
+      }
+
+      return { nextLayers, clippedPhotoIds: clippedIds };
+    },
+    [getFillableClipBoxes, isPortraitClipBox]
+  );
+
+  // Fill active sheet boxes from selected matching Portrait & Landscape photos
+  const handleFillSheetFromSelectedPhotos = useCallback(
+    (overridePhotoIds?: string[]) => {
+      const curSheet = latestSheetRef.current;
+      const boxCounts = computeSheetBoxCounts(curSheet.layers);
+      if (boxCounts.total === 0) {
+        pushToast('No clip boxes found on the active sheet.', 'warning');
+        return;
+      }
+
+      const rawIds =
+        overridePhotoIds && overridePhotoIds.length > 0
+          ? overridePhotoIds
+          : Array.from(selectedPhotoIdsRef.current);
+      const idSet = new Set(rawIds);
+      const chosenPhotos = photosRef.current.filter((p) => idSet.has(p.id));
+      const selPortrait = chosenPhotos.filter(
+        (p) => p.height > p.width || Boolean(p.isPortrait)
+      ).length;
+      const selLandscape = chosenPhotos.length - selPortrait;
+
+      if (
+        chosenPhotos.length !== boxCounts.total ||
+        selPortrait !== boxCounts.portrait ||
+        selLandscape !== boxCounts.landscape
+      ) {
+        pushToast(
+          `Need ${boxCounts.portrait} Portrait & ${boxCounts.landscape} Landscape images to Fill`,
+          'warning'
+        );
+        return;
+      }
+
+      const { nextLayers, clippedPhotoIds } = clipPhotosIntoLayerList(
+        curSheet.layers,
+        chosenPhotos,
+        clipAsSmartObject,
+        { strictMatch: true }
+      );
+      if (clippedPhotoIds.length === 0) {
+        pushToast(
+          `Need ${boxCounts.portrait} Portrait & ${boxCounts.landscape} Landscape images to Fill`,
+          'warning'
+        );
+        return;
+      }
+
+      mutateSheet((prev) => ({ ...prev, layers: nextLayers }), true);
+      setManualUsedIds((prev) => {
+        const next = new Set(prev);
+        clippedPhotoIds.forEach((id) => next.add(id));
+        return next;
+      });
+      setManualUnusedIds((prev) => {
+        const next = new Set(prev);
+        clippedPhotoIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      pushToast(
+        `Filled ${clippedPhotoIds.length} box(es) (${boxCounts.portrait}P · ${boxCounts.landscape}L)`,
+        'success'
+      );
+    },
+    [clipAsSmartObject, clipPhotosIntoLayerList, computeSheetBoxCounts, mutateSheet, pushToast]
+  );
+
+  // Photoshop-style "Convert to Layers" — inserts half-sheet layout onto Left / Right / Center,
+  // auto-clips selected photos, and smart-replaces on re-click with the same selected photos!
   const handleInsertLayout = useCallback(
     async (layout: PsdTemplateItem) => {
       try {
+        const selIds = Array.from(selectedPhotoIdsRef.current);
+        const selPhotoSet = new Set(selIds);
+        const selectedPhotosOrdered = selIds
+          .map((id) => photosRef.current.find((p) => p.id === id))
+          .filter((p): p is PhotoItem => Boolean(p && selPhotoSet.has(p.id)));
+        const photoKey = [...selIds].sort().join(',');
+
+        const curDocId = activeDocIdRef.current;
+        const curLayers = latestSheetRef.current.layers;
+        const last = lastAppliedLayoutRef.current;
+        const shouldSmartReplace = Boolean(
+          selectedPhotosOrdered.length > 0 &&
+            last &&
+            last.docId === curDocId &&
+            last.photoKey === photoKey &&
+            last.layerIds.some((lid) => curLayers.some((l) => l.id === lid))
+        );
+
+        const targetPlacement = shouldSmartReplace && last ? last.placement : layoutPlacement;
+        const removeIds = shouldSmartReplace && last ? new Set(last.layerIds) : null;
+
         const converted = await loadLayoutPsdAsLayers(
           layout,
-          sheet.spec.workWidth,
-          sheet.spec.workHeight,
-          layoutPlacement
+          latestSheetRef.current.spec.workWidth,
+          latestSheetRef.current.spec.workHeight,
+          targetPlacement
         );
         if (converted.length === 0) {
           pushToast('Layout PSD had no visible layers to insert.', 'warning');
           return;
         }
-        mutateSheet(
-          (prev) => ({
+
+        const { nextLayers: finalInserted, clippedPhotoIds } =
+          selectedPhotosOrdered.length > 0
+            ? clipPhotosIntoLayerList(converted, selectedPhotosOrdered, clipAsSmartObject, {
+                strictMatch: false,
+              })
+            : { nextLayers: converted, clippedPhotoIds: [] };
+
+        mutateSheet((prev) => {
+          const baseLayers = removeIds
+            ? prev.layers.filter((l) => !removeIds.has(l.id))
+            : prev.layers;
+          return {
             ...prev,
-            layers: insertAboveSelected(prev.layers, converted, primarySelectedLayerId),
-          }),
-          true
-        );
-        setSelectedLayerIds(converted.map((l) => l.id));
+            layers: removeIds
+              ? [...baseLayers, ...finalInserted]
+              : insertAboveSelected(baseLayers, finalInserted, primarySelectedLayerId),
+          };
+        }, true);
+
+        setSelectedLayerIds(finalInserted.map((l) => l.id));
         setSelectedClipTarget('slot');
-        pushToast(
-          `Inserted "${layout.name.replace(/\.psd$/i, '')}" (${converted.length} layers) on ${layoutPlacement.toUpperCase()}`,
-          'success'
-        );
+
+        if (clippedPhotoIds.length > 0) {
+          setManualUsedIds((prev) => {
+            const next = new Set(prev);
+            clippedPhotoIds.forEach((id) => next.add(id));
+            return next;
+          });
+          setManualUnusedIds((prev) => {
+            const next = new Set(prev);
+            clippedPhotoIds.forEach((id) => next.delete(id));
+            return next;
+          });
+          lastAppliedLayoutRef.current = {
+            docId: curDocId,
+            placement: targetPlacement,
+            layerIds: finalInserted.map((l) => l.id),
+            photoKey,
+          };
+        } else {
+          lastAppliedLayoutRef.current = null;
+        }
+
+        const cleanName = layout.name.replace(/\.psd$/i, '');
+        if (shouldSmartReplace && clippedPhotoIds.length > 0) {
+          pushToast(
+            `Replaced with "${cleanName}" & clipped ${clippedPhotoIds.length} image(s) on ${targetPlacement.toUpperCase()}`,
+            'success'
+          );
+        } else if (clippedPhotoIds.length > 0) {
+          pushToast(
+            `Applied "${cleanName}" & clipped ${clippedPhotoIds.length} image(s) on ${targetPlacement.toUpperCase()}`,
+            'success'
+          );
+        } else {
+          pushToast(
+            `Inserted "${cleanName}" (${finalInserted.length} layers) on ${targetPlacement.toUpperCase()}`,
+            'success'
+          );
+        }
       } catch (err) {
         pushToast(
           `Failed to insert layout: ${err instanceof Error ? err.message : String(err)}`,
@@ -6468,12 +6773,12 @@ export default function App() {
       }
     },
     [
+      clipAsSmartObject,
+      clipPhotosIntoLayerList,
       layoutPlacement,
       mutateSheet,
       primarySelectedLayerId,
       pushToast,
-      sheet.spec.workHeight,
-      sheet.spec.workWidth,
     ]
   );
 
@@ -9227,7 +9532,408 @@ export default function App() {
   const executeVoiceCommandRef = useRef(executeVoiceCommand);
   executeVoiceCommandRef.current = executeVoiceCommand;
 
-  // Connect Studio WebSocket (?role=studio) to receive phone voice commands (with auto-reconnect)
+  // ── Mobile Controller Interactive Workspace: Actions + Sync + 160px JPEG Thumb Responder ──
+  const studioWsRef = useRef<WebSocket | null>(null);
+  const ctrlThumbCacheRef = useRef<Map<string, string>>(new Map());
+  const ctrlThumbInflightRef = useRef<Set<string>>(new Set());
+  const ctrlThumbQueueRef = useRef<Array<{ key: string; type: string; id: string }>>([]);
+  const ctrlThumbActiveRef = useRef<number>(0);
+
+  photosRef.current = photos;
+  const layoutsRef = useRef(layouts);
+  layoutsRef.current = layouts;
+  const templatesRef = useRef(templates);
+  templatesRef.current = templates;
+  const selectedLayerIdsRef = useRef(selectedLayerIds);
+  selectedLayerIdsRef.current = selectedLayerIds;
+  const selectedPhotoIdsRef = useRef(selectedPhotoIds);
+  selectedPhotoIdsRef.current = selectedPhotoIds;
+  const usedPhotoIdsRef = useRef(usedPhotoIds);
+  usedPhotoIdsRef.current = usedPhotoIds;
+
+  const lastWorkspaceListsSigRef = useRef<string>('');
+  const SPECIAL_BIG_RED_RE = /(big|highlight|half|hlaf|special)/i;
+
+  const pushControllerWorkspace = useCallback((forceLists = false) => {
+    const curSheet = latestSheetRef.current;
+    const selLayers = selectedLayerIdsRef.current;
+    const selPhotos = selectedPhotoIdsRef.current;
+    const usedSet = usedPhotoIdsRef.current;
+    const workW = Math.max(1, curSheet.spec.workWidth);
+    const workH = Math.max(1, curSheet.spec.workHeight);
+
+    const layerOrderMap = new Map<string, number>();
+    selLayers.forEach((lid, i) => layerOrderMap.set(lid, i + 1));
+
+    const wsLayers = curSheet.layers
+      .filter((l) => l.visible && l.type !== 'background')
+      .map((l) => ({
+        id: l.id,
+        name: l.name,
+        type: l.type,
+        x: l.x / workW,
+        y: l.y / workH,
+        w: l.width / workW,
+        h: l.height / workH,
+        rotation: l.rotation || 0,
+        isClipBox: l.type === 'clip_box' || /RAPID_CLIP_BOX/i.test(l.name),
+        isShapeLayer: Boolean(l.isShapeLayer),
+        hasPhoto: Boolean(l.clippedPhoto?.src || (l.type === 'image' && l.sourcePhotoId)),
+        selected: layerOrderMap.has(l.id),
+        selectOrder: layerOrderMap.get(l.id),
+      }));
+
+    const payload: Record<string, unknown> = {
+      sheet: {
+        id: curSheet.id,
+        title: curSheet.title,
+        workWidth: workW,
+        workHeight: workH,
+        layers: wsLayers,
+        boxCounts: computeSheetBoxCounts(curSheet.layers),
+      },
+      selectedLayerIds: selLayers,
+      selectedPhotoIds: Array.from(selPhotos),
+    };
+
+    const curPhotos = photosRef.current;
+    const curLayouts = layoutsRef.current;
+    const curPsds = templatesRef.current;
+
+    const listsSig = [
+      curPhotos.length,
+      curPhotos[0]?.id || '',
+      curPhotos[curPhotos.length - 1]?.id || '',
+      usedSet.size,
+      selPhotos.size,
+      curLayouts.length,
+      curLayouts[0]?.id || '',
+      curPsds.length,
+      curPsds[0]?.id || '',
+      Array.from(usedSet).sort().join(','),
+      Array.from(selPhotos).join(','),
+    ].join('|');
+
+    if (forceLists || listsSig !== lastWorkspaceListsSigRef.current) {
+      lastWorkspaceListsSigRef.current = listsSig;
+      payload.images = curPhotos.map((p) => {
+        const isBig = SPECIAL_BIG_RED_RE.test(p.name) || Boolean(p.isHighlight);
+        const isPort = p.height > p.width || Boolean(p.isPortrait);
+        const isSq = p.width > 0 && p.height > 0 && Math.abs(p.width - p.height) / Math.max(p.width, p.height) < 0.06;
+        return {
+          id: p.id,
+          name: p.name,
+          width: p.width,
+          height: p.height,
+          orientation: isSq ? 'square' : isPort ? 'portrait' : 'landscape',
+          border: isBig ? 'red' : isPort ? 'yellow' : 'normal',
+          isUsed: usedSet.has(p.id),
+          isSelected: selPhotos.has(p.id),
+          serverDir: p.serverDir,
+        };
+      });
+      payload.layouts = curLayouts.map((lo) => ({
+        id: lo.id,
+        name: lo.name.replace(/\.psd$/i, ''),
+        totalSlots: lo.totalSlots,
+        portraitCount: lo.portraitCount,
+        landscapeCount: lo.landscapeCount,
+      }));
+      payload.psds = curPsds.map((ps) => ({
+        id: ps.id,
+        name: ps.name.replace(/\.psd$/i, ''),
+        totalSlots: ps.totalSlots,
+        portraitCount: ps.portraitCount,
+        landscapeCount: ps.landscapeCount,
+      }));
+    }
+
+    void fetch('/api/controller/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  }, [computeSheetBoxCounts]);
+
+  const pushControllerWorkspaceRef = useRef(pushControllerWorkspace);
+  pushControllerWorkspaceRef.current = pushControllerWorkspace;
+
+  const encodeSmallThumbJpeg = useCallback(async (src: string): Promise<string | null> => {
+    if (!src) return null;
+    try {
+      const img = new Image();
+      if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+        img.crossOrigin = 'anonymous';
+      }
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('load_failed'));
+        img.src = src;
+      });
+      const nw = img.naturalWidth || img.width;
+      const nh = img.naturalHeight || img.height;
+      if (!nw || !nh) return null;
+      const scale = Math.min(1, 160 / nw);
+      const tw = Math.max(8, Math.round(nw * scale));
+      const th = Math.max(8, Math.round(nh * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = tw;
+      canvas.height = th;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.fillStyle = '#18181f';
+      ctx.fillRect(0, 0, tw, th);
+      ctx.drawImage(img, 0, 0, tw, th);
+      return canvas.toDataURL('image/jpeg', 0.65);
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const sendThumbReply = useCallback((key: string, jpeg: string | null) => {
+    const ws = studioWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN && (!jpeg || jpeg.length < 220000)) {
+      try {
+        ws.send(JSON.stringify({ t: 'thumb_data', key, jpeg: jpeg || '' }));
+        return;
+      } catch {
+        // fallback to HTTP
+      }
+    }
+    void fetch('/api/controller/thumb', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key, jpeg: jpeg || '' }),
+    }).catch(() => {});
+  }, []);
+
+  const pumpThumbQueue = useCallback(() => {
+    while (ctrlThumbActiveRef.current < 4 && ctrlThumbQueueRef.current.length > 0) {
+      const job = ctrlThumbQueueRef.current.shift()!;
+      ctrlThumbActiveRef.current += 1;
+      void (async () => {
+        try {
+          const cached = ctrlThumbCacheRef.current.get(job.key);
+          if (cached) {
+            sendThumbReply(job.key, cached);
+            return;
+          }
+          let src = '';
+          if (job.type === 'image') {
+            const p = photosRef.current.find((x) => x.id === job.id);
+            src = p?.thumbnailSrc || p?.src || '';
+          } else if (job.type === 'layout') {
+            const lo = layoutsRef.current.find((x) => x.id === job.id);
+            src = lo?.thumbnailUrl || '';
+          } else if (job.type === 'psd') {
+            const ps = templatesRef.current.find((x) => x.id === job.id);
+            src = ps?.thumbnailUrl || '';
+          }
+          const jpeg = src ? await encodeSmallThumbJpeg(src) : null;
+          if (jpeg) {
+            if (ctrlThumbCacheRef.current.size > 600) {
+              const firstKey = ctrlThumbCacheRef.current.keys().next().value;
+              if (firstKey) ctrlThumbCacheRef.current.delete(firstKey);
+            }
+            ctrlThumbCacheRef.current.set(job.key, jpeg);
+          }
+          sendThumbReply(job.key, jpeg);
+        } finally {
+          ctrlThumbInflightRef.current.delete(job.key);
+          ctrlThumbActiveRef.current -= 1;
+          pumpThumbQueue();
+        }
+      })();
+    }
+  }, [encodeSmallThumbJpeg, sendThumbReply]);
+
+  const enqueueThumbReq = useCallback(
+    (key: string, type: string, id: string) => {
+      if (!key || ctrlThumbInflightRef.current.has(key)) return;
+      const cached = ctrlThumbCacheRef.current.get(key);
+      if (cached) {
+        sendThumbReply(key, cached);
+        return;
+      }
+      ctrlThumbInflightRef.current.add(key);
+      ctrlThumbQueueRef.current.push({ key, type, id });
+      pumpThumbQueue();
+    },
+    [pumpThumbQueue, sendThumbReply]
+  );
+
+  const enqueueThumbReqRef = useRef(enqueueThumbReq);
+  enqueueThumbReqRef.current = enqueueThumbReq;
+
+  const executeWorkspaceAction = useCallback(
+    (msg: Record<string, unknown>) => {
+      const action = String(msg.action || '');
+      switch (action) {
+        case 'refresh_workspace': {
+          pushControllerWorkspaceRef.current(true);
+          break;
+        }
+        case 'select_layer': {
+          if (Array.isArray(msg.layerIds)) {
+            const validIds = msg.layerIds
+              .map(String)
+              .filter((lid) => latestSheetRef.current.layers.some((l) => l.id === lid));
+            setSelectedLayerIds(validIds);
+            setSelectedClipTarget('slot');
+          } else if (typeof msg.layerId === 'string') {
+            const lid = msg.layerId;
+            const mode = String(msg.mode || 'single');
+            if (mode === 'toggle') {
+              setSelectedLayerIds((prev) =>
+                prev.includes(lid) ? prev.filter((x) => x !== lid) : [...prev, lid]
+              );
+            } else {
+              setSelectedLayerIds([lid]);
+            }
+            setSelectedClipTarget('slot');
+          }
+          break;
+        }
+        case 'clip_photo_to_layer': {
+          const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
+          const layerId = typeof msg.layerId === 'string' ? msg.layerId : '';
+          if (!photoId || !layerId) break;
+          const targetLayer = latestSheetRef.current.layers.find((l) => l.id === layerId);
+          if (!targetLayer || targetLayer.type === 'background') break;
+          if (targetLayer.type === 'clip_box') {
+            handleDropPhotoOnSlot(layerId, photoId);
+          } else {
+            handleBatchClipSelectedPhotos([photoId], [layerId]);
+          }
+          break;
+        }
+        case 'dblclick_photo': {
+          const photoId = typeof msg.photoId === 'string' ? msg.photoId : '';
+          if (!photoId) break;
+          handleDoubleClickPhoto(photoId);
+          // Auto-advance selection to next empty clip box if available
+          window.setTimeout(() => {
+            const curLayers = latestSheetRef.current.layers;
+            const empties = curLayers
+              .filter((l) => l.type === 'clip_box' && !l.clippedPhoto && l.visible)
+              .sort((a, b) => {
+                const rowDiff = Math.abs(a.y - b.y);
+                if (rowDiff > Math.min(a.height, b.height) * 0.35) return a.y - b.y;
+                return a.x - b.x;
+              });
+            if (empties.length > 0) {
+              setSelectedLayerIds([empties[0].id]);
+              setSelectedClipTarget('slot');
+            }
+          }, 40);
+          break;
+        }
+        case 'batch_clip': {
+          const pIds = Array.isArray(msg.photoIds) ? msg.photoIds.map(String) : [];
+          const lIds = Array.isArray(msg.layerIds) ? msg.layerIds.map(String) : [];
+          if (pIds.length === 0 || lIds.length === 0) break;
+          setSelectedPhotoIds(new Set(pIds));
+          setSelectedLayerIds(lIds);
+          handleBatchClipSelectedPhotos(pIds, lIds);
+          break;
+        }
+        case 'mark_photos_used': {
+          const pIds = Array.isArray(msg.photoIds) ? msg.photoIds.map(String) : [];
+          const used = Boolean(msg.used);
+          if (pIds.length === 0) break;
+          handleMarkPhotosUsed(pIds, used);
+          setSelectedPhotoIds(new Set());
+          break;
+        }
+        case 'fill_sheet': {
+          const pIds = Array.isArray(msg.photoIds) ? msg.photoIds.map(String) : undefined;
+          handleFillSheetFromSelectedPhotos(pIds);
+          break;
+        }
+        case 'apply_layout': {
+          const layoutId = typeof msg.layoutId === 'string' ? msg.layoutId : '';
+          const layout = layoutsRef.current.find((l) => l.id === layoutId);
+          if (layout) {
+            void handleInsertLayout(layout);
+          } else {
+            pushToast('Selected layout is no longer loaded.', 'warning');
+          }
+          break;
+        }
+        case 'open_psd': {
+          const psdId = typeof msg.psdId === 'string' ? msg.psdId : '';
+          const tpl = templatesRef.current.find((t) => t.id === psdId);
+          if (tpl) {
+            void handleSelectTemplate(tpl, { forceUntitled: true });
+          } else {
+            pushToast('Selected PSD template is no longer loaded.', 'warning');
+          }
+          break;
+        }
+        case 'drop_psd_on_sheet': {
+          const psdId = typeof msg.psdId === 'string' ? msg.psdId : '';
+          const tpl = templatesRef.current.find((t) => t.id === psdId);
+          if (!tpl) {
+            pushToast('Selected PSD template is no longer loaded.', 'warning');
+            break;
+          }
+          void (async () => {
+            try {
+              let psdFile: File | null = tpl.file || null;
+              if (!psdFile && tpl.handle) {
+                psdFile = await tpl.handle.getFile();
+              }
+              if (!psdFile && tpl.fileUrl) {
+                const resp = await fetch(tpl.fileUrl);
+                if (!resp.ok) throw new Error('Could not read PSD file');
+                const blob = await resp.blob();
+                psdFile = new File([blob], tpl.name.endsWith('.psd') ? tpl.name : `${tpl.name}.psd`, {
+                  type: 'image/vnd.adobe.photoshop',
+                });
+              }
+              if (psdFile) {
+                setPendingCanvasPsdDrop([psdFile]);
+                pushToast(`Confirm placing "${tpl.name}" as layers on PC.`, 'info');
+              } else {
+                pushToast('Could not read PSD file bytes for placement.', 'error');
+              }
+            } catch (err) {
+              pushToast(
+                `Failed to load PSD: ${err instanceof Error ? err.message : String(err)}`,
+                'error'
+              );
+            }
+          })();
+          break;
+        }
+        default:
+          break;
+      }
+    },
+    [
+      handleBatchClipSelectedPhotos,
+      handleDoubleClickPhoto,
+      handleDropPhotoOnSlot,
+      handleFillSheetFromSelectedPhotos,
+      handleInsertLayout,
+      handleMarkPhotosUsed,
+      handleSelectTemplate,
+      pushToast,
+    ]
+  );
+
+  const executeWorkspaceActionRef = useRef(executeWorkspaceAction);
+  executeWorkspaceActionRef.current = executeWorkspaceAction;
+
+  // Debounced sync of active sheet layers, selection & photo/layout/PSD metadata to Mobile Controller
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      pushControllerWorkspaceRef.current(false);
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [sheet, photos, layouts, templates, selectedLayerIds, selectedPhotoIds, usedPhotoIds]);
+
+  // Connect Studio WebSocket (?role=studio) to receive phone voice commands, workspace actions & thumb requests
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
@@ -9239,8 +9945,10 @@ export default function App() {
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const url = `${proto}//${window.location.host}/ws/controller?role=studio`;
         ws = new WebSocket(url);
+        studioWsRef.current = ws;
         ws.onopen = () => {
           syncControllerConfig(studioSettingsRef.current);
+          pushControllerWorkspaceRef.current(true);
         };
         ws.onmessage = (ev) => {
           try {
@@ -9255,6 +9963,10 @@ export default function App() {
                 stroke: typeof msg.stroke === 'boolean' ? msg.stroke : undefined,
                 layoutId: typeof msg.layoutId === 'string' ? msg.layoutId : undefined,
               });
+            } else if (msg.t === 'ws_action' && msg.action) {
+              executeWorkspaceActionRef.current(msg);
+            } else if (msg.t === 'thumb_req' && typeof msg.key === 'string' && typeof msg.type === 'string' && typeof msg.id === 'string') {
+              enqueueThumbReqRef.current(msg.key, msg.type, msg.id);
             } else if (msg.t === 'studio_layout' && Array.isArray(msg.items)) {
               const normalized = normalizeControllerStudioLayout(msg.items);
               setStudioSettings((prev) => {
@@ -9268,6 +9980,7 @@ export default function App() {
           }
         };
         ws.onclose = () => {
+          if (studioWsRef.current === ws) studioWsRef.current = null;
           if (!closedByCleanup) {
             reconnectTimer = window.setTimeout(connect, 2500);
           }
@@ -9289,6 +10002,7 @@ export default function App() {
     connect();
     return () => {
       closedByCleanup = true;
+      if (studioWsRef.current === ws) studioWsRef.current = null;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       try {
         ws?.close();
@@ -10259,6 +10973,8 @@ export default function App() {
             onDockImagesWindow={() => void handleDockImagesWindow()}
             thumbSize={thumbSize}
             onChangeThumbSize={setThumbSize}
+            sheetBoxCounts={sheetBoxCounts}
+            onFillSheetFromSelectedPhotos={() => handleFillSheetFromSelectedPhotos()}
             selectedLayerCount={selectedLayerIds.length}
             onApplyAsset={(asset) => void handleApplyAsset(asset)}
             onBuilderCreateLayout={handleBuilderCreateLayout}

@@ -10,7 +10,7 @@ import { createBaseBackgroundLayer, DEFAULT_LAYER_STYLE } from '../data/demoLibr
 import { buildLayoutClipBoxes } from './layoutBuilder';
 import { loadLayoutPsdAsLayers } from './psdEngine';
 
-export const ALLOWED_BUILDER_COUNTS = [1, 4, 5, 6, 7, 8, 9] as const;
+export const ALLOWED_BUILDER_COUNTS = [1, 4, 5, 7, 8, 9] as const;
 export type AllowedBuilderCount = (typeof ALLOWED_BUILDER_COUNTS)[number];
 
 export type AutoPhotoTag = 'big' | 'portrait' | 'landscape';
@@ -104,22 +104,28 @@ function sortPhotosSerially(photos: PhotoItem[]): PhotoItem[] {
   );
 }
 
-function makeBuilderOption(count: AllowedBuilderCount): AutoSideLayoutOption {
+function makeBuilderOption(
+  count: AllowedBuilderCount,
+  options?: { rounded?: boolean; stroke?: boolean }
+): AutoSideLayoutOption {
+  const rounded = typeof options?.rounded === 'boolean' ? options.rounded : Math.random() < 0.5;
+  const stroke = typeof options?.stroke === 'boolean' ? options.stroke : Math.random() < 0.65;
   return {
     kind: 'builder',
     id: `builder-${count}`,
     label: count === 1 ? 'Builder 1 (Big Single Box)' : `Builder ${count} Boxes`,
     slotCount: count,
     builderCount: count,
-    rounded: false,
-    stroke: true,
+    rounded,
+    stroke,
   };
 }
 
 function pickNearestAllowedBuilderCount(targetCount: number): AllowedBuilderCount {
   if (targetCount <= 1) return 1;
-  // STRICT RULE: Never return 2 or 3! Map 2->4 or 1, 3->4.
+  // STRICT RULE: Never return 2, 3, or 6! Only allow [1, 4, 5, 7, 8, 9].
   if (targetCount === 2 || targetCount === 3) return 4;
+  if (targetCount === 6) return Math.random() < 0.5 ? 5 : 7;
   if (targetCount >= 9) return 9;
   return targetCount as AllowedBuilderCount;
 }
@@ -161,43 +167,43 @@ function pickBestSideLayout(
   forceBigSingle: boolean
 ): AutoSideLayoutOption {
   if (forceBigSingle) {
-    return {
-      kind: 'builder',
-      id: 'builder-1',
-      label: 'Builder 1 (Big Single Box)',
-      slotCount: 1,
-      builderCount: 1,
-      rounded: false,
-      stroke: true,
-    };
+    return makeBuilderOption(1, { rounded: false, stroke: true });
   }
 
   const count = Math.max(1, sidePhotos.length);
+  const nearestCount = pickNearestAllowedBuilderCount(count);
+  const isExactAllowedBuilder = ALLOWED_BUILDER_COUNTS.includes(count as AllowedBuilderCount);
 
-  // STRICT SERIAL ORIENTATION FIRST: pick user-loaded layout whose Left-to-Right/Top-to-Bottom
-  // slot orientations best match the exact upcoming serial photos!
+  // Collect matching user-loaded layouts (matching slot count + orientation score)
   const candidates = loadedLayouts
     .filter((tpl) => tpl.totalSlots === count)
     .map((tpl) => ({
       tpl,
       score: scoreLayoutSerialOrientationMatch(tpl, sidePhotos),
     }))
+    .filter((c) => c.score > 0)
     .sort((a, b) => b.score - a.score || a.tpl.name.localeCompare(b.tpl.name, undefined, { numeric: true }));
 
-  if (candidates.length > 0 && candidates[0].score > 0) {
-    const chosen = candidates[0].tpl;
-    return {
-      kind: 'loaded',
-      id: `loaded-${chosen.id}`,
-      label: `Layout: ${chosen.name.replace(/\.psd$/i, '')} (${chosen.portraitCount}P/${chosen.landscapeCount}L)`,
-      slotCount: chosen.totalSlots,
-      templateId: chosen.id,
-      portraitCount: chosen.portraitCount,
-      landscapeCount: chosen.landscapeCount,
-    };
+  if (candidates.length > 0) {
+    // Randomly mix between matching Loaded Layouts (~60%) and allowed Builder presets (~40%)
+    // so generated albums feel varied instead of picking the exact same first layout every time.
+    const preferBuilder = isExactAllowedBuilder && Math.random() < 0.38;
+    if (!preferBuilder) {
+      const topScore = candidates[0].score;
+      const topPool = candidates.filter((c) => c.score >= topScore - 2);
+      const chosen = topPool[Math.floor(Math.random() * topPool.length)].tpl;
+      return {
+        kind: 'loaded',
+        id: `loaded-${chosen.id}`,
+        label: `Layout: ${chosen.name.replace(/\.psd$/i, '')} (${chosen.portraitCount}P/${chosen.landscapeCount}L)`,
+        slotCount: chosen.totalSlots,
+        templateId: chosen.id,
+        portraitCount: chosen.portraitCount,
+        landscapeCount: chosen.landscapeCount,
+      };
+    }
   }
 
-  const nearestCount = pickNearestAllowedBuilderCount(count);
   return makeBuilderOption(nearestCount);
 }
 
